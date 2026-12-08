@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.dll binary
+*.pt binary
+*.blend binary
+*.png binary
+*.zip binary
