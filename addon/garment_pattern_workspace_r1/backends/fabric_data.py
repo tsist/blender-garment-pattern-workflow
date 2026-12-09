@@ -89,3 +89,58 @@ def coefficients(data, material):
     stiffness = factors / compliance
     diagonal = 2. * base['bend'] / (compliance[:, 3] + compliance[:, 4])
     return density, stiffness[:, :3], np.column_stack((stiffness[:, 3:], diagonal))
+
+
+def hysteresis_parameters(data, material):
+    """Derive per-piece KES-inspired bending hysteresis & membrane compression-softening parameters.
+
+    Returns (yield_angle_rad, hyst_ratio, comp_ratio), each float32 shape (n_pieces,).
+    - yield_angle_rad: slip curvature threshold theta_y (rad); crisp wovens & heavier fabrics hold sharper creases
+      (~0.09-0.15 rad), slick linings/sheers slip easily (~0.04-0.06 rad), knits sit in the middle (~0.07-0.10 rad).
+    - hyst_ratio: bounded dry-friction bending ratio relative to elastic bend weight (capped <= 0.55 for NeDO stability).
+    - comp_ratio: smooth C1 compression stiffness floor (< 1.0 softens in-plane buckling so natural wrinkles form).
+    """
+    properties = piece_properties(data)
+    n_pieces = len(data.get("piece_names", ())) or 1
+    if properties is None:
+        density = np.full(n_pieces, float(data["density_kg_m2"]), dtype=np.float64)
+        c_row = np.array([material["relative_compliance"][k] for k in COMPLIANCES], dtype=np.float64)
+        compliance = np.tile(c_row[None, :], (n_pieces, 1))
+    else:
+        density, compliance = properties
+
+    # Normalize areal weight [0.06 .. 0.42 kg/m^2] -> [0 .. 1]
+    w_norm = np.clip((density - 0.06) / 0.36, 0.0, 1.0)
+    # Knit indicator: high weft stretch compliance (> 1.8)
+    weft_c = compliance[:, 1]
+    bend_c = 0.5 * (compliance[:, 3] + compliance[:, 4])
+    is_knit = np.clip((weft_c - 1.4) / 1.4, 0.0, 1.0)
+    is_drapy = np.clip((bend_c - 1.6) / 1.4, 0.0, 1.0)
+
+    # Yield angle (rad): 0.045 (sheer/satin) .. 0.145 (heavy denim/canvas), knits ~0.075-0.10
+    yield_rad = 0.065 + 0.080 * w_norm - 0.025 * is_drapy - 0.015 * is_knit
+    yield_rad = np.clip(yield_rad, 0.040, 0.160)
+
+    # Dry-friction bending ratio (bounded strictly for explicit/learned optimizer stability)
+    hyst_ratio = 0.30 + 0.22 * w_norm - 0.08 * is_drapy
+    hyst_ratio = np.clip(hyst_ratio, 0.18, 0.52)
+
+    # Compression softening ratio: soft knits/drapy ~0.24, poplin/twill ~0.32, heavy canvas/denim ~0.46
+    comp_ratio = 0.28 + 0.18 * w_norm - 0.06 * is_knit - 0.04 * is_drapy
+    comp_ratio = np.clip(comp_ratio, 0.20, 0.55)
+
+    # Optional explicit overrides from material.json
+    overrides = material.get("kes_hysteresis") if isinstance(material, dict) else None
+    if isinstance(overrides, dict):
+        if "yield_angle_rad" in overrides:
+            yield_rad[:] = float(overrides["yield_angle_rad"])
+        if "hyst_ratio" in overrides:
+            hyst_ratio[:] = float(overrides["hyst_ratio"])
+        if "comp_ratio" in overrides:
+            comp_ratio[:] = float(overrides["comp_ratio"])
+
+    return (
+        yield_rad.astype(np.float32),
+        hyst_ratio.astype(np.float32),
+        comp_ratio.astype(np.float32),
+    )

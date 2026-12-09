@@ -1616,6 +1616,84 @@ def universal_arrange(scene, *, mode='smart', slot_overrides=None, clearance_mm=
     )
 
 
+def snap_piece_to_seam(scene, piece_id, *, target_pieces=None, max_stretch_ratio=1.50, clearance_mm=6.0):
+    """Non-physics Part-to-Seam: Kabsch rigid fit + 1/d^2 flexible bend onto target sewn partners."""
+    from . import joint_arrangement_ui
+    return joint_arrangement_ui.apply_snap_piece_to_seam(
+        scene, piece_id, target_pieces=target_pieces,
+        max_stretch_ratio=max_stretch_ratio, clearance_mm=clearance_mm,
+    )
+
+
+def push_piece_outside(scene, piece_ids, *, clearance_mm=8.0, target_pieces=None):
+    """Non-physics Move Outside: push selected piece(s) outward along neighboring cloth front normals."""
+    from . import joint_arrangement_ui
+    return joint_arrangement_ui.apply_push_piece_outside(
+        scene, piece_ids, clearance_mm=clearance_mm, target_pieces=target_pieces,
+    )
+
+
+def diagnose_garment(scene, *, target='auto', check_cloth_crossings=True, penetration_tol_mm=0.5, stretch_warn_ratio=1.25):
+    """Run unified 3-level honest garment diagnosis (confirmed red / candidate yellow / unchecked gray)."""
+    from . import garment_diagnosis
+    return garment_diagnosis.diagnose_garment(
+        scene, target=target, check_cloth_crossings=check_cloth_crossings,
+        penetration_tol_mm=penetration_tol_mm, stretch_warn_ratio=stretch_warn_ratio,
+    )
+
+
+def measure_body_iso(scene, reference=None, *, mode='tape'):
+    """Measure ISO 8559-1 anatomical heights & girths (default 2D convex-hull tape mode)."""
+    from . import garment_measure
+    return garment_measure.measure_body_iso(scene, reference=reference, mode=mode)
+
+
+def measure_garment_ease(scene, *, target='auto', mode='tape', target_ease_mm=None, cover_gap_deg=90.0):
+    """Cut dressed garment on ISO 8559-1 body planes and return Body / Cloth / Ease / Target Delta table."""
+    from . import garment_measure
+    return garment_measure.measure_garment_ease(
+        scene, target=target, mode=mode, target_ease_mm=target_ease_mm, cover_gap_deg=cover_gap_deg,
+    )
+
+
+def true_dart_mouth(scene, piece_id, dart_id, *, fold_towards='a', actor='agent'):
+    """Fold a dart closed in 2D and compute the smooth mitered cap peak on the outer seam."""
+    from . import pattern_tools_2d
+    return pattern_tools_2d.true_dart_mouth(scene, piece_id, dart_id, fold_towards=fold_towards, actor=actor)
+
+
+def slash_and_spread(scene, piece_id, p0_mm, p1_mm, *, spread_mm=40.0, mode='fan', pivot='start', fixed_side='left', actor='agent'):
+    """Slash a closed pattern piece and spread one side (fan pivot flare or parallel gather)."""
+    from . import pattern_tools_2d
+    return pattern_tools_2d.slash_and_spread(
+        scene, piece_id, p0_mm, p1_mm, spread_mm=spread_mm, mode=mode, pivot=pivot, fixed_side=fixed_side, actor=actor,
+    )
+
+
+def blend_seam_corner(scene, seam_id, *, endpoint='both', span_mm=30.0, actor='agent'):
+    """Smooth cubic tangents across a sewn corner over span_mm on both joined pieces."""
+    from . import pattern_tools_2d
+    return pattern_tools_2d.blend_seam_corner(scene, seam_id, endpoint=endpoint, span_mm=span_mm, actor=actor)
+
+
+def clone_internal_as_piece(scene, piece_id, line_id, *, new_piece_id=None, new_name=None, auto_sew=True, open_top=True, push_outside_mm=8.0, actor='agent'):
+    """Clone an internal line loop into a standalone pattern piece with optional auto-sew tacks."""
+    from . import pattern_tools_2d
+    return pattern_tools_2d.clone_internal_as_piece(
+        scene, piece_id, line_id, new_piece_id=new_piece_id, new_name=new_name,
+        auto_sew=auto_sew, open_top=open_top, push_outside_mm=push_outside_mm, actor=actor,
+    )
+
+
+def extend_outline_keep_internal(scene, piece_id, edge_ids, offset_mm, *, internal_line_id=None, internal_line_name=None, actor='agent'):
+    """Offset selected boundary edges outward by offset_mm while saving original edges as an internal line."""
+    from . import pattern_tools_2d
+    return pattern_tools_2d.extend_outline_keep_internal(
+        scene, piece_id, edge_ids, offset_mm,
+        internal_line_id=internal_line_id, internal_line_name=internal_line_name, actor=actor,
+    )
+
+
 def set_dressing_stages(scene, stage_map, *, actor='agent'):
     """Persistently assign inside-out dressing stage numbers (1..5; 0=auto) to pattern pieces."""
     if not isinstance(stage_map, dict) or not stage_map:

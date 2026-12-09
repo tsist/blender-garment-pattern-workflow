@@ -552,14 +552,58 @@ def _draw_launcher_outside_workspace(layout, context):
     env_box.operator("gpw.check_gpu_runtime", text="检测 GPU 运行环境", icon="VIEWZOOM")
 
 
+def garment_lifecycle_state(scene, document) -> tuple[str, str]:
+    """Compute the explicit 4-state garment lifecycle: 平片 / 已摆位 / 已调姿 / 已试穿."""
+    from . import joint_arrangement_ui, live_cloth, precise_tryon, saved_tryon
+
+    if not document.get("pieces"):
+        return ("FLAT", "平片")
+    sim_state = live_cloth.state(scene)
+    has_review = (
+        isinstance(scene.get(precise_tryon.STATIC_RESULT), bpy.types.Scene)
+        or isinstance(scene.get(precise_tryon.RESULT), bpy.types.Scene)
+    )
+    if sim_state != "IDLE" or has_review or saved_tryon.KEY in scene:
+        return ("TRYON", "已试穿")
+
+    arranged = bool(joint_arrangement_ui._AUTHORITY in scene)
+    if not arranged:
+        placements = document.get("placements") or {}
+        for pl in placements.values():
+            if not isinstance(pl, dict):
+                continue
+            bend = float(pl.get("bend_radius_mm") or 0.0)
+            rot = pl.get("rotation_deg") or (0.0, 0.0, 0.0)
+            if abs(bend) > 1e-3 or any(abs(float(r)) > 1e-2 for r in rot):
+                arranged = True
+                break
+    if not arranged:
+        return ("FLAT", "平片")
+
+    # Detect posed avatar (non-identity armature pose or active motion clip).
+    posed = bool(getattr(scene, "gpw_motion_source", None) is not None)
+    ref = getattr(scene.gpw_place, "reference", None)
+    if not posed and ref is not None:
+        arm = getattr(ref, "parent", None)
+        if arm is None or arm.type != "ARMATURE":
+            arm = next((m.object for m in getattr(ref, "modifiers", ()) if m.type == "ARMATURE" and m.object), None)
+        if arm is not None and getattr(arm, "pose", None) is not None:
+            for pb in arm.pose.bones:
+                if (pb.location.length > 1e-4) or (abs(pb.rotation_quaternion.angle) > 1e-3 if pb.rotation_mode == "QUATERNION" else any(abs(a) > 1e-3 for a in pb.rotation_euler)):
+                    posed = True
+                    break
+    return ("POSED", "已调姿") if posed else ("ARRANGED", "已摆位")
+
+
 def _draw_status_strip(layout, context, document):
-    from . import live_cloth, piece_mesh, ui_chrome
+    from . import live_cloth, piece_mesh, precise_tryon, ui_chrome
 
     scene = context.scene
     n_pieces = len(document.get("pieces", {}))
     n_seams = len(document.get("seams", {}))
     avatar_ok = bool(scene.gpw_place.reference and scene.gpw_place.avatar_collision_enabled)
     sim_state = live_cloth.state(scene)
+    state_code, state_label = garment_lifecycle_state(scene, document)
 
     spacings = []
     for pid in document.get("pieces", {}):
@@ -570,21 +614,33 @@ def _draw_status_strip(layout, context, document):
 
     strip = layout.box()
     if n_pieces == 0:
-        ui_chrome.draw_card_header(strip, "空白服装工程", icon="INFO", badge="待建版")
+        ui_chrome.draw_card_header(strip, "空白服装工程", icon="INFO", badge="平片 · 待建版")
         ui_chrome.draw_wrapped_labels(strip, "先点击「画轮廓」绘制首张裁片，或打开已有纸样工程。", max_units=33.0)
         return
 
-    sim_badge = {"IDLE": "待机", "RUNNING": f"模拟 F{live_cloth.frame(scene)}", "PAUSED": f"暂停 F{live_cloth.frame(scene)}"}.get(sim_state, "")
+    if sim_state == "RUNNING":
+        badge = f"{state_label} · 模拟 F{live_cloth.frame(scene)}"
+    elif sim_state == "PAUSED":
+        badge = f"{state_label} · 暂停 F{live_cloth.frame(scene)}"
+    else:
+        badge = state_label
     ui_chrome.draw_card_header(
         strip,
         f"{n_pieces} 张裁片 · {n_seams} 条配缝",
         icon="MOD_CLOTH",
-        badge=sim_badge,
+        badge=badge,
     )
     meta = strip.row(align=True)
     meta.scale_y = 0.85
     meta.label(text=f"网格：{mesh_tag}", icon="MESH_DATA")
     meta.label(text="人台：已就绪" if avatar_ok else "人台：未指定", icon="CHECKMARK" if avatar_ok else "ERROR")
+    if state_code == "TRYON":
+        quick = strip.row(align=True)
+        quick.scale_y = 0.95
+        if sim_state != "IDLE":
+            quick.operator("gpw.sidebar_sim", text="回到摆位", icon="LOOP_BACK").command = "RESET"
+        if isinstance(scene.get(precise_tryon.STATIC_RESULT), bpy.types.Scene):
+            quick.operator("gpw.view_precise_tryon", text="看静立", icon="HIDE_OFF").standing_only = True
 
 
 def _draw_stage_draft(layout, context, ui, current_role, document, piece):
@@ -619,6 +675,9 @@ def _draw_stage_draft(layout, context, ui, current_role, document, piece):
     mirror_ui.draw_panel(tools_box, context, document)
 
     _tool_controls(layout, context, ui)
+    from . import garment_measure, pattern_tools_2d
+    pattern_tools_2d.draw_2d_tailor_card(layout, context)
+    garment_measure.draw_measure_card(layout, context)
     if ui.tool == "EDIT":
         _shared_dimensions(layout, document)
         if piece:
@@ -725,11 +784,13 @@ def _draw_stage_tryon(layout, context, ui):
     if notice:
         ui_chrome.draw_wrapped_labels(live_box, notice, max_units=33.0, icon="INFO")
 
-    from . import craft_ui
+    from . import craft_ui, garment_diagnosis, garment_measure
     document = api.view(scene)
     craft_ui.draw_craft_card(layout, context, document, _active(document, ui))
 
     avatar_ui.draw_tryon_box(layout, context)
+    garment_diagnosis.draw_diagnosis_card(layout, context)
+    garment_measure.draw_measure_card(layout, context)
 
 
 def _draw_stage_export(layout, context, ui, current_role, document):

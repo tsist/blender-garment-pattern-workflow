@@ -158,6 +158,61 @@ def apply_universal_arrange(
     return report
 
 
+def apply_snap_piece_to_seam(
+    scene,
+    piece_id: str,
+    *,
+    target_pieces: list[str] | None = None,
+    max_stretch_ratio: float = 1.50,
+    clearance_mm: float = 6.0,
+) -> dict:
+    """Non-physics Part-to-Seam: snap one piece to its sewn partners and commit into material authority."""
+    from . import precise_tryon
+    if live_cloth.state(scene) != "IDLE" or precise_tryon.busy(scene):
+        raise ValueError("请先结束当前实时试衣或后台精算，再贴合目标缝边。")
+    with tempfile.TemporaryDirectory(prefix="gpw-snap-") as folder:
+        info = gpu_scene.export_scene(scene, folder, backend="nedo", prepared_only=False)
+        with np.load(info["geometry"], allow_pickle=False) as archive:
+            data = dict(archive)
+    arranged, report = universal_arrange.snap_piece_to_seam_data(
+        data,
+        piece_id,
+        target_pieces=target_pieces,
+        max_stretch_ratio=max_stretch_ratio,
+        clearance_mm=clearance_mm,
+    )
+    _store_committed(scene, arranged)
+    _redraw()
+    return report
+
+
+def apply_push_piece_outside(
+    scene,
+    piece_ids,
+    *,
+    clearance_mm: float = 8.0,
+    target_pieces: list[str] | None = None,
+) -> dict:
+    """Non-physics Move Outside: push selected piece(s) outward past neighboring cloth layers."""
+    from . import precise_tryon
+    if live_cloth.state(scene) != "IDLE" or precise_tryon.busy(scene):
+        raise ValueError("请先结束当前实时试衣或后台精算，再执行叠层一键外移。")
+    pids = [piece_ids] if isinstance(piece_ids, str) else list(piece_ids)
+    with tempfile.TemporaryDirectory(prefix="gpw-outside-") as folder:
+        info = gpu_scene.export_scene(scene, folder, backend="nedo", prepared_only=False)
+        with np.load(info["geometry"], allow_pickle=False) as archive:
+            data = dict(archive)
+    arranged, report = universal_arrange.push_piece_outside_data(
+        data,
+        pids,
+        clearance_mm=clearance_mm,
+        target_pieces=target_pieces,
+    )
+    _store_committed(scene, arranged)
+    _redraw()
+    return report
+
+
 def has_stale_placement(scene):
     return _AUTHORITY in scene and bool(scene.get(_STALE))
 
@@ -273,7 +328,7 @@ def _runtime(scene):
     from . import gpu_playback
     py = gpu_playback.interpreter()
     if py is None:
-        raise ValueError("尚未找到 NeDO / Warp GPU Python 运行时，请在插件偏好设置中选择包含 Warp 1.20 的 Python。")
+        raise ValueError("尚未找到 NeDO / Warp GPU 运行时，请安装内置 Warp 的完整扩展包，或在扩展偏好设置中选择包含 NVIDIA Warp 的 Python。")
     return py.resolve()
 
 
@@ -540,6 +595,60 @@ class GPW_OT_universal_arrange(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class GPW_OT_snap_piece_to_seam(bpy.types.Operator):
+    bl_idname = "gpw.snap_piece_to_seam"
+    bl_label = "贴合目标缝边"
+    bl_description = "不跑物理，把当前裁片沿其已启用的跨片缝边刚体对齐并柔性贴合到相邻裁片上"
+    bl_options = {"REGISTER", "UNDO"}
+    piece_id: bpy.props.StringProperty(name="裁片编号", default="", options={"SKIP_SAVE"})
+
+    def execute(self, context):
+        scene = context.scene
+        pid = self.piece_id or scene.gpw_ui.active_id
+        doc = api.view(scene)
+        if not pid or pid not in doc.get("pieces", {}):
+            self.report({"WARNING"}, "请先选中一张要贴合的裁片。")
+            return {"CANCELLED"}
+        try:
+            rep = apply_snap_piece_to_seam(scene, pid)
+            mode_zh = "柔性贴合" if rep["mode"] == "bent_to_seam" else "刚体保形贴合"
+            self.report(
+                {"INFO"},
+                f"已完成「{doc['pieces'][pid]['name']}」{mode_zh}（缝距 {rep['before_med_gap_mm']:.1f}→{rep['after_med_gap_mm']:.1f} mm）",
+            )
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class GPW_OT_push_piece_outside(bpy.types.Operator):
+    bl_idname = "gpw.push_piece_outside"
+    bl_label = "叠层一键外移"
+    bl_description = "不跑物理，把当前裁片沿相邻最外层布料外法向平滑推出指定间距（默认 8 mm）以消除叠层穿插"
+    bl_options = {"REGISTER", "UNDO"}
+    piece_id: bpy.props.StringProperty(name="裁片编号", default="", options={"SKIP_SAVE"})
+    clearance_mm: bpy.props.FloatProperty(name="外移间距 (mm)", default=8.0, min=1.0, max=40.0, options={"SKIP_SAVE"})
+
+    def execute(self, context):
+        scene = context.scene
+        pid = self.piece_id or scene.gpw_ui.active_id
+        doc = api.view(scene)
+        if not pid or pid not in doc.get("pieces", {}):
+            self.report({"WARNING"}, "请先选中一张要外移的裁片。")
+            return {"CANCELLED"}
+        try:
+            rep = apply_push_piece_outside(scene, [pid], clearance_mm=float(self.clearance_mm))
+            self.report(
+                {"INFO"},
+                f"已将「{doc['pieces'][pid]['name']}」外移（最大偏移 {rep['max_shift_mm']:.1f} mm）",
+            )
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
 class GPW_OT_universal_slot_save(bpy.types.Operator):
     bl_idname = "gpw.universal_slot_save"
     bl_label = "保存当前裁片部位槽位"
@@ -610,6 +719,10 @@ def draw(layout, context):
     cta.scale_y = 1.3
     cta.operator("gpw.universal_arrange", text="智能包裹摆位", icon="MOD_CLOTH").mode = "SMART"
     cta.operator("gpw.universal_arrange", text="全衣重包", icon="FILE_REFRESH").mode = "FULL"
+    pre_row = card.row(align=True)
+    pre_row.scale_y = 1.15
+    pre_row.operator("gpw.snap_piece_to_seam", text="贴合目标缝边", icon="SNAP_EDGE")
+    pre_row.operator("gpw.push_piece_outside", text="叠层一键外移", icon="EXPORT")
     if _AUTHORITY in scene:
         card.operator("gpw.joint_arrange_clear", text="还原初始摆位", icon="LOOP_BACK")
 
@@ -670,7 +783,8 @@ def register():
     bpy.types.Scene.gpw_slot_wrap_scale = bpy.props.FloatProperty(name="包裹系数", default=1.0, min=0.5, max=1.8)
     bpy.types.Scene.gpw_slot_z_shift_mm = bpy.props.FloatProperty(name="高度微调 (mm)", default=0.0, min=-200.0, max=200.0)
     for cls in (GPW_OT_joint_preview,GPW_OT_joint_apply,GPW_OT_joint_cancel,GPW_OT_joint_clear,
-                GPW_OT_universal_arrange,GPW_OT_universal_slot_save,GPW_PT_universal_arrange):
+                GPW_OT_universal_arrange,GPW_OT_snap_piece_to_seam,GPW_OT_push_piece_outside,
+                GPW_OT_universal_slot_save,GPW_PT_universal_arrange):
         bpy.utils.register_class(cls)
     bpy.app.handlers.load_pre.append(_clear)
     bpy.utils.register_class(automatic_fit.GPW_OT_automatic_fit)
@@ -693,7 +807,8 @@ def unregister():
     if bpy.app.timers.is_registered(_poll):bpy.app.timers.unregister(_poll)
     if _draw_handle is not None:bpy.types.SpaceView3D.draw_handler_remove(_draw_handle,"WINDOW");_draw_handle=None
     if _clear in bpy.app.handlers.load_pre:bpy.app.handlers.load_pre.remove(_clear)
-    for cls in (GPW_PT_universal_arrange,GPW_OT_universal_slot_save,GPW_OT_universal_arrange,
+    for cls in (GPW_PT_universal_arrange,GPW_OT_universal_slot_save,GPW_OT_push_piece_outside,
+                GPW_OT_snap_piece_to_seam,GPW_OT_universal_arrange,
                 GPW_OT_joint_clear,GPW_OT_joint_cancel,GPW_OT_joint_apply,GPW_OT_joint_preview):
         bpy.utils.unregister_class(cls)
     for prop in ("gpw_slot_region","gpw_slot_layer","gpw_slot_clearance_mm","gpw_slot_layer_step_mm",

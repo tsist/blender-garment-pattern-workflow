@@ -1,0 +1,29 @@
+schema_version = "1.0.0"
+
+id = "garment_pattern_workspace_r1"
+version = "0.40.0"
+name = "服装打板工作台 (Garment Pattern Workspace)"
+tagline = "Commercial 2D millimetre pattern drafting & Pure-Warp NeDO GPU cloth fitting for Blender"
+maintainer = "Blender AI"
+type = "add-on"
+blender_version_min = "5.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Modeling", "Physics", "3D View"]
+
+copyright = [
+  "2026 Blender AI (garment_pattern_workspace_r1)",
+  "2022-2026 NVIDIA Corporation (warp-lang, Apache-2.0, bundled in win64-full build)",
+]
+
+[permissions]
+files = "Import/export AAMA DXF sewing patterns, OBJ/FBX review meshes, and local solver temp files"
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  ".*",
+  "/*.zip",
+  "*.blend[1-9]",
+  ".venv/",
+]

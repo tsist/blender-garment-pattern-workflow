@@ -63,10 +63,15 @@ def _validate_topstitch(document: dict, record: dict) -> dict:
 
     stitch_len = craft_state._finite_number(record.get("stitch_length_mm", 3.4), "针距 (mm)", 1.2, 12.0)
     gap_ratio = craft_state._finite_number(record.get("gap_ratio", 0.24), "针眼间隙比", 0.05, 0.55)
-    radius_mm = craft_state._finite_number(record.get("thread_radius_mm", 0.34), "缝线半径 (mm)", 0.12, 1.5)
-    lift_mm = craft_state._finite_number(record.get("lift_mm", 0.22), "表面浮起 (mm)", 0.02, 2.0)
-    color_hex = str(record.get("color_hex") or "#D8D2C5").strip()
-    fabric_materials.hex_rgba(color_hex)  # Validate hex format
+    # B-04: refined default 0.28 mm thread radius & automatic tonal thread color matching piece fabric.
+    radius_mm = craft_state._finite_number(record.get("thread_radius_mm", 0.28), "缝线半径 (mm)", 0.12, 1.5)
+    lift_mm = craft_state._finite_number(record.get("lift_mm", 0.20), "表面浮起 (mm)", 0.02, 2.0)
+    raw_color = str(record.get("color_hex") or "AUTO").strip()
+    if raw_color.upper() == "AUTO":
+        color_hex = "AUTO"
+    else:
+        fabric_materials.hex_rgba(raw_color)  # Validate explicit #RRGGBB format
+        color_hex = raw_color.upper()
 
     name = str(record.get("name") or f"明线 {tid[:6]}").strip()
     out = dict(
@@ -160,15 +165,60 @@ def _offset_rail_inside(piece: dict, poly: np.ndarray, offset_mm: float) -> np.n
     return shifted
 
 
+def resolve_thread_color_hex(source, doc: dict, piece_id: str, raw_color_hex: str) -> str:
+    """Resolve 'AUTO' topstitch thread color to a half-step darker shade of the piece's fabric (B-04)."""
+    code = str(raw_color_hex or "AUTO").strip()
+    if code and code.upper() != "AUTO":
+        return code.upper()
+
+    base_srgb = None
+    try:
+        from . import piece_mesh
+        obj = piece_mesh.object_for(source, piece_id)
+        if obj is not None and obj.data is not None and len(obj.data.materials):
+            mat = obj.data.materials[0]
+            if mat is not None:
+                c_a = mat.get("gpw_color_a")
+                c_b = mat.get("gpw_color_b")
+                if c_a and c_b:
+                    ha, hb = str(c_a).strip().lstrip("#"), str(c_b).strip().lstrip("#")
+                    if len(ha) == 6 and len(hb) == 6:
+                        base_srgb = tuple(
+                            0.5 * (int(ha[i:i + 2], 16) + int(hb[i:i + 2], 16))
+                            for i in (0, 2, 4)
+                        )
+                if base_srgb is None:
+                    dc = getattr(mat, "diffuse_color", None)
+                    if dc is not None:
+                        base_srgb = tuple(
+                            fabric_materials._linear_to_srgb(float(dc[i])) * 255.0
+                            for i in range(3)
+                        )
+    except Exception:
+        base_srgb = None
+
+    if base_srgb is None:
+        return "#5A5650"
+
+    r, g, b = base_srgb
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    scale = 0.72 if luma < 55.0 else (0.62 if luma > 180.0 else 0.68)
+    tr = max(14, min(235, int(round(r * scale))))
+    tg = max(14, min(235, int(round(g * scale))))
+    tb = max(14, min(235, int(round(b * scale))))
+    return f"#{tr:02X}{tg:02X}{tb:02X}"
+
+
 def _thread_material(color_hex: str) -> bpy.types.Material:
     code = str(color_hex).strip().lstrip("#").upper()
     name = f"GPW_3D明线_{code}"
     mat = bpy.data.materials.get(name)
-    if mat is None:
+    if mat is None or int(mat.get("gpw_topstitch_shader_v", 0)) < 2:
         mat = fabric_materials.make_hardware_material(
-            name, color_hex=color_hex, roughness=0.62, metallic=0.0, coat=0.04,
+            name, color_hex=color_hex, roughness=0.74, metallic=0.0, specular=0.22, coat=0.02,
         )
         mat["gpw_topstitch_material"] = True
+        mat["gpw_topstitch_shader_v"] = 2
     return mat
 
 
@@ -250,11 +300,13 @@ def publish_topstitches(
         fmask = piece_id[tri[:, 0]] == pi
         piece_cache[pname] = (nodes, rest_xy_mm[nodes], inv[tri[fmask]])
 
-    # Group topstitches by color_hex so one garment adds only 1-2 clean lightweight thread objects
+    # Group topstitches by resolved color_hex so one garment adds only 1-2 clean lightweight thread objects
     by_color: dict[str, list[dict]] = {}
     for rec in records.values():
-        by_color.setdefault(rec["color_hex"].upper(), []).append(rec)
+        eff_hex = resolve_thread_color_hex(source, doc, rec["piece"], rec.get("color_hex", "AUTO"))
+        by_color.setdefault(eff_hex, []).append(rec)
 
+    tag = "" if static else "动作 · "
     published = 0
     for color_hex, group in by_color.items():
         # Collect all barycentrically bound dash triples: (ga0, w0, ga_m, wm, ga1, w1, sgn, lift_m, rad_m)
@@ -351,7 +403,11 @@ def publish_topstitches(
         if not v0 or not f0:
             continue
         code = color_hex.lstrip("#")
-        tmesh = bpy.data.meshes.new(f"明线网格 · {code}")
+        t_mname = f"明线网格 · {tag}{code}"
+        t_oname = f"明线 · {tag}{code}"
+        tmesh = bpy.data.meshes.new(t_mname)
+        from . import precise_tryon
+        precise_tryon._claim_clean_name(bpy.data.meshes, tmesh, t_mname, source)
         tmesh.from_pydata(v0, [], f0)
         tmesh.materials.append(_thread_material(color_hex))
         if len(tmesh.polygons):
@@ -359,7 +415,8 @@ def publish_topstitches(
         thickness.ensure_box_uv(tmesh)
         tmesh.update()
         owned.append(tmesh)
-        tobj = bpy.data.objects.new(f"明线 · {code}", tmesh)
+        tobj = bpy.data.objects.new(t_oname, tmesh)
+        precise_tryon._claim_clean_name(bpy.data.objects, tobj, t_oname, source)
         review.collection.objects.link(tobj)
         owned.append(tobj)
 

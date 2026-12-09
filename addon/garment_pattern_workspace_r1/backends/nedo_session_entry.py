@@ -7,6 +7,9 @@ import sys
 from time import perf_counter
 
 import numpy as np
+import compiler_paths as _compiler_paths
+
+_compiler_paths.apply()
 import warp as wp
 
 from nedo_solver import PureWarpNeDOSolver

@@ -53,11 +53,41 @@ def _paper_to_world_mm(doc: dict, pid: str, xy_mm: tuple[float, float], mesh_cac
     return None
 
 
-def _seam_ease_exemption(doc: dict, sid: str, seam: dict, len_a: float, len_b: float) -> str:
-    """Return exemption tag if seam length mismatch is an intentional tailoring allowance."""
+def _is_knit_piece(doc: dict, pid: str) -> bool:
+    """Return True if piece uses a knit/stretch fabric (weft_stretch >= 1.8 or knit/rib/jersey keyword)."""
+    pf = (doc.get("piece_fabrics") or {}).get(pid)
+    fabrics = doc.get("fabrics") or {}
+    fab = fabrics.get(pf) if pf else None
+    if fab is None and len(fabrics) == 1:
+        fab = next(iter(fabrics.values()))
+    if isinstance(fab, dict):
+        try:
+            if float(fab.get("weft_stretch", 1.0)) >= 1.8:
+                return True
+        except (TypeError, ValueError):
+            pass
+        ftag = f"{fab.get('id', '')} {fab.get('name', '')}".lower()
+        if any(k in ftag for k in ("knit", "rib", "jersey", "stretch", "针织", "罗纹", "弹力", "卫衣", "毛衣")):
+            return True
+    p = (doc.get("pieces") or {}).get(pid) or {}
+    ptag = f"{pid} {p.get('name', '')}".lower()
+    return any(k in ptag for k in ("rib", "罗纹"))
+
+
+def _seam_ease_exemption(doc: dict, sid: str, seam: dict, len_a: float, len_b: float) -> tuple[str, str]:
+    """Return (exemption_tag, max_severity) for intentional tailoring ease or knit negative ease.
+
+    max_severity:
+      - "INFO": fully exempted intentional tailoring allowance (does NOT trigger ERROR or WARNING)
+      - "WARNING": oversized stretch/ease worthy of a reminder, never a hard blocking ERROR
+      - "": not exempted (standard strict balance rules apply)
+    """
+    if seam.get("intentional_ease") or seam.get("allow_ease"):
+        return "intentional_ease", "INFO"
+
     plan = (doc.get("notch_plans") or {}).get(sid)
     if plan and plan.get("enabled") and plan.get("valid"):
-        return "notch_plan"
+        return "notch_plan", "INFO"
 
     pa, pb = seam["a"]["piece"], seam["b"]["piece"]
     edges_a = {e for e, _, _ in paper_seams.resolved_side(doc, seam["a"])}
@@ -72,20 +102,37 @@ def _seam_ease_exemption(doc: dict, sid: str, seam: dict, len_a: float, len_b: f
         if (ec.get("piece") == pa and ec.get("edge_id") in edges_a) or (
             ec.get("piece") == pb and ec.get("edge_id") in edges_b
         ):
-            return "edge_elastic"
+            return "edge_elastic", "INFO"
 
     diff = abs(len_a - len_b)
     pct = diff / max(min(len_a, len_b), 1.0) * 100.0
     na = f"{pa} {doc['pieces'][pa].get('name', '')}".lower()
     nb = f"{pb} {doc['pieces'][pb].get('name', '')}".lower()
-    has_sleeve = ("sleeve" in na or "袖" in na) ^ ("sleeve" in nb or "袖" in nb)
-    has_body = any(k in (na + " " + nb) for k in ("front", "back", "yoke", "body", "前", "后", "育克", "身"))
-    has_cuff = any(k in (na + " " + nb) for k in ("cuff", "袖口", "克夫"))
-    if has_sleeve and has_cuff and diff <= 26.0:
-        return "cuff_gather_ease"
-    if has_sleeve and has_body and diff <= 22.0 and pct <= 14.0:
-        return "sleeve_cap_ease"
-    return ""
+
+    # B-07: Classify cuff independently BEFORE checking sleeve so Chinese "左袖克夫" never breaks XOR!
+    cuff_keys = ("cuff", "袖口", "克夫")
+    is_cuff_a = any(k in na for k in cuff_keys)
+    is_cuff_b = any(k in nb for k in cuff_keys)
+    is_sleeve_a = ("sleeve" in na or "袖" in na) and not is_cuff_a
+    is_sleeve_b = ("sleeve" in nb or "袖" in nb) and not is_cuff_b
+    is_body_a = any(k in na for k in ("front", "back", "yoke", "body", "前", "后", "育克", "身")) and not is_sleeve_a and not is_cuff_a
+    is_body_b = any(k in nb for k in ("front", "back", "yoke", "body", "前", "后", "育克", "身")) and not is_sleeve_b and not is_cuff_b
+
+    if ((is_sleeve_a and is_cuff_b) or (is_sleeve_b and is_cuff_a)) and diff <= 26.0:
+        return "cuff_gather_ease", "INFO"
+    if ((is_sleeve_a and is_body_b) or (is_sleeve_b and is_body_a)) and diff <= 22.0 and pct <= 14.0:
+        return "sleeve_cap_ease", "INFO"
+
+    # Knit / rib negative-ease exemption (e.g. rib neckband, knit cuff/waistband 5%-16% stretch allowance)
+    knit_pair = _is_knit_piece(doc, pa) or _is_knit_piece(doc, pb)
+    band_keys = ("band", "neck", "collar", "rib", "waistband", "cuff", "领", "罗纹", "腰头", "克夫", "下摆条")
+    has_band = any(k in na for k in band_keys) or any(k in nb for k in band_keys)
+    if knit_pair and (has_band or pct <= 12.0):
+        if pct <= 16.0 and diff <= 36.0:
+            return "knit_negative_ease", "INFO"
+        if pct <= 25.0 and diff <= 55.0:
+            return "knit_negative_ease_high", "WARNING"
+    return "", ""
 
 
 def _effective_piece_bbox_mm(doc: dict, pid: str) -> dict:
@@ -196,6 +243,7 @@ def audit_garment_preflight(
 
     seam_length_issues = []
     seam_twist_issues = []
+    exempted_ease_notes = []
     checked_seams = 0
 
     for sid, seam in sorted((doc.get("seams") or {}).items()):
@@ -230,8 +278,26 @@ def audit_garment_preflight(
         # 1. 2D Seam Length Balance
         len_a, len_b = float(path_a.length), float(path_b.length)
         diff_mm = abs(len_a - len_b)
-        exempt = _seam_ease_exemption(doc, sid, seam, len_a, len_b)
-        if not exempt and diff_mm > length_warn_mm:
+        exempt_tag, exempt_sev = _seam_ease_exemption(doc, sid, seam, len_a, len_b)
+        if exempt_tag and diff_mm > length_warn_mm:
+            note = dict(
+                seam_id=sid,
+                seam_name=seam.get("name", sid),
+                piece_a=pa,
+                piece_b=pb,
+                len_a_mm=round(len_a, 2),
+                len_b_mm=round(len_b, 2),
+                diff_mm=round(diff_mm, 2),
+                exemption=exempt_tag,
+                severity=exempt_sev,
+                kind="INTENTIONAL_EASE",
+                message=f"配缝「{seam.get('name', sid)}」({pa}↔{pb}) 弧长差 {diff_mm:.2f} mm 已按合理缩量/吃势放行（{exempt_tag}）",
+            )
+            if exempt_sev == "WARNING":
+                seam_length_issues.append(note)
+            else:
+                exempted_ease_notes.append(note)
+        elif not exempt_tag and diff_mm > length_warn_mm:
             sev = "ERROR" if diff_mm > length_error_mm else "WARNING"
             seam_length_issues.append(dict(
                 seam_id=sid,
@@ -384,6 +450,7 @@ def audit_garment_preflight(
         seam_twist_issues=seam_twist_issues,
         lining_size_issues=lining_size_issues,
         workflow_warnings=workflow_warnings,
+        exempted_ease_notes=exempted_ease_notes,
         summary=summary,
     )
 

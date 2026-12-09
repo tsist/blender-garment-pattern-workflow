@@ -8,6 +8,12 @@ import math
 from pathlib import Path
 
 import numpy as np
+if __package__:
+    from . import compiler_paths as _compiler_paths
+else:
+    import compiler_paths as _compiler_paths
+
+_compiler_paths.apply()
 import warp as wp
 
 if __package__:

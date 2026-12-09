@@ -431,6 +431,10 @@ def export_scene(scene, output_dir, *, run=None, backend="nedo", prepared_only=F
         [1 if (craft_state.piece_state(doc, p)["frozen"] or p in run_frozen) else 0 for p in names],
         dtype=np.int32,
     )
+    piece_strengthened = np.asarray(
+        [1 if craft_state.piece_state(doc, p)["strengthened"] else 0 for p in names],
+        dtype=np.int32,
+    )
     piece_pressure = np.asarray(
         [float(craft_state.piece_state(doc, p)["pressure_pa"]) for p in names],
         dtype=np.float32,
@@ -456,7 +460,7 @@ def export_scene(scene, output_dir, *, run=None, backend="nedo", prepared_only=F
         rest_xy_m=np.concatenate([np.asarray(charts[p],dtype=float)*.001 for p in names]),
         piece_id=np.repeat(np.arange(len(names),dtype=np.int32),counts),piece_names=np.asarray(names),
         grain_xy=axes,piece_density_kg_m2=density,piece_compliance=compliance,
-        piece_frozen=piece_frozen,piece_pressure_pa=piece_pressure,piece_shrink_xy=piece_shrink,
+        piece_frozen=piece_frozen,piece_strengthened=piece_strengthened,piece_pressure_pa=piece_pressure,piece_shrink_xy=piece_shrink,
         face_bond_mem_scale=face_bond_mem,face_bond_bend_scale=face_bond_bend,face_bond_mass_add=face_bond_mass,
         pin_names=np.asarray(pin_names,dtype=str),pin_mode=pin_modes,
         pin_idx=np.asarray([np.array(v)+offsets[p] for p,v,w in anchors],dtype=np.int32).reshape(-1,3),

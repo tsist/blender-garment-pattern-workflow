@@ -202,7 +202,7 @@ def _measure_nedo(fabric, spacing_mm=piece_mesh.DEFAULT_SPACING_MM):
     from pathlib import Path
     from . import gpu_playback, grain_physics
 
-    py = gpu_playback.interpreter()
+    py, extra_pp = gpu_playback.runtime_spec()
     if py is None:
         return None
     values = _snapshot(fabric)
@@ -268,6 +268,8 @@ def _measure_nedo(fabric, spacing_mm=piece_mesh.DEFAULT_SPACING_MM):
     env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONNOUSERSITE='1')
     for k in ('PYTHONHOME', 'PYTHONPATH'):
         env.pop(k, None)
+    if extra_pp:
+        env['PYTHONPATH'] = extra_pp
     try:
         res = subprocess.run(
             [str(py), '-B', '-c', script, json.dumps(payload)],

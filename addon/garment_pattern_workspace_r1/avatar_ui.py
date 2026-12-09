@@ -150,6 +150,9 @@ def draw_review_card(layout, context):
     cta = box.row()
     cta.scale_y = 1.4
     cta.operator("gpw.view_precise_tryon", text="返回制版场景继续编辑", icon="BACK")
+    from . import garment_diagnosis, garment_measure
+    garment_diagnosis.draw_diagnosis_card(layout, context)
+    garment_measure.draw_measure_card(layout, context)
     ui_chrome.draw_wrapped_labels(
         layout,
         "提示：当前场景仅用于观察静立与动作试穿成衣；点击上方按钮可立刻切回制版场景改版或实时拉布。",

@@ -276,6 +276,8 @@ def _toolbar_rows(context):
 
 def observe_toolbar_hover(context, event):
     """Track pointer hover over the custom 2D/3D floating toolbars for smooth highlights & tooltips."""
+    from . import notice
+    notice.track(context, event)
     if role(context) is None or context.region is None or context.region.type != "WINDOW":
         return
     key = (context.window.as_pointer(), context.area.as_pointer())

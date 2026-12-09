@@ -26,7 +26,41 @@ def _inside_triangle(point, a, b, c):
     return min(turns) >= 0 and max(turns) > 0 or max(turns) <= 0 and min(turns) < 0
 
 
-def horizontal_loop(vertices_mm, triangles, pick_mm, *, include_source=False, ambiguity_mm=0.):
+def convex_hull_2d(points_xy):
+    """Counter-clockwise 2D convex hull (monotone chain) for ISO 8559-1 tape-measure circumference."""
+    pts = np.asarray(points_xy, dtype=np.float64)
+    if pts.ndim != 2 or len(pts) < 3:
+        return pts
+    pts = np.unique(np.round(pts[:, :2], 6), axis=0)
+    if len(pts) < 3:
+        return pts
+
+    def _half(seq):
+        h = []
+        for p in seq:
+            while len(h) >= 2:
+                a, b = h[-2], h[-1]
+                if (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0.0:
+                    break
+                h.pop()
+            h.append(p)
+        return h
+
+    lo = _half(pts)
+    up = _half(pts[::-1])
+    return np.asarray(lo[:-1] + up[:-1], dtype=np.float64)
+
+
+def tape_perimeter_mm(points_xy):
+    """Perimeter of the 2D convex hull of a cross-section (bridges chest/spine hollows like a real tailor's tape)."""
+    hull = convex_hull_2d(points_xy)
+    if len(hull) < 2:
+        return 0.0
+    closed = np.vstack([hull, hull[:1]])
+    return float(np.linalg.norm(np.diff(closed, axis=0), axis=1).sum())
+
+
+def horizontal_loop(vertices_mm, triangles, pick_mm, *, include_source=False, ambiguity_mm=0., mode='surface'):
     """Return the unique nearest section, raising ValueError on a local ambiguity.
 
     The intersection graph uses source vertex and edge identities. Disconnected
@@ -160,7 +194,15 @@ def horizontal_loop(vertices_mm, triangles, pick_mm, *, include_source=False, am
                  for a, b in pairs)
     if abs(area2) <= tie_eps * length:
         raise ValueError("截面退化，无法得到可靠周长")
-    result = {"points_mm": points, "length_mm": length}
+    tape_len = tape_perimeter_mm(np.asarray(points, dtype=np.float64)[:, :2])
+    eff_len = tape_len if str(mode).lower() == 'tape' else length
+    result = {
+        "points_mm": points,
+        "length_mm": eff_len,
+        "surface_length_mm": length,
+        "tape_length_mm": tape_len,
+        "mode": 'tape' if str(mode).lower() == 'tape' else 'surface',
+    }
     if include_source:
         result['source_edge'] = ordered[0]
         result['other_edges'] = [group[1][0] for group in groups[1:]]

@@ -372,8 +372,18 @@ class PointerDrag:
                     self.started = True
                 origin = Vector(grab_info(scene)['origin_world'])
                 target = _target(context, origin, self.start_pixel, pixel, self.axis)
+                pull_through = bool(event.ctrl and event.alt)
+                untangle = bool(event.ctrl and event.shift and not event.alt)
+                run_s = live_cloth._session(scene) if not st.worn else None
+                if run_s is not None and run_s.grab_solver is not None and run_s.grab_solver.grab is not None:
+                    run_s.grab_solver.grab.pull_through = pull_through
+                    run_s.grab_solver.grab.untangle = untangle
                 st.alignment = '' if self.axis == 'FREE' else self.axis + ' 轴'
-                snap = _snap_point(context, pixel) if st.snap and not event.alt else None
+                if pull_through:
+                    st.alignment = (st.alignment + ' · ' if st.alignment else '') + '穿层拉布(Ctrl+Alt)'
+                elif untangle:
+                    st.alignment = (st.alignment + ' · ' if st.alignment else '') + '保长解缠(Ctrl+Shift)'
+                snap = _snap_point(context, pixel) if st.snap and not event.alt and not event.ctrl else None
                 if snap:
                     target = origin + constrain(snap[0] - origin, self.axis)
                     st.alignment = (st.alignment + ' · ' if st.alignment else '') + '对齐 ' + snap[1]

@@ -4,8 +4,13 @@ Zero PyTorch / zero Triton dependencies. Adapts NeDO's Apache-2.0 separators & D
 """
 from __future__ import annotations
 
-from collections import defaultdict
 import numpy as np
+if __package__:
+    from . import compiler_paths as _compiler_paths
+else:
+    import compiler_paths as _compiler_paths
+
+_compiler_paths.apply()
 import warp as wp
 
 wp.set_module_options({"enable_backward": False})
@@ -853,6 +858,296 @@ def build_mesh_edges_and_hinges(faces_np: np.ndarray):
     return edges, hinges_arr, hinge_edge_map
 
 
+MAX_STITCH_GROUP = 64
+
+
+def stitch_group_pairs(
+    edges: list[tuple[int, int]] | np.ndarray,
+    *,
+    max_group: int = MAX_STITCH_GROUP,
+) -> tuple[list[tuple[int, int]], dict]:
+    """Find transitive stitch-group pairs (3+ vertices pulled to the same point across multiple seams).
+
+    Uses Union-Find strictly over cross-seam / fastener stitch links (never interior mesh edges).
+    Returns (extra_pairs, stats) where extra_pairs are sorted (i, j), i < j, not directly linked.
+    """
+    parent: dict[int, int] = {}
+
+    def root(x: int) -> int:
+        r = x
+        while parent[r] != r:
+            r = parent[r]
+        while parent[x] != r:
+            nxt = parent[x]
+            parent[x] = r
+            x = nxt
+        return r
+
+    direct: set[tuple[int, int]] = set()
+    for a_raw, b_raw in edges:
+        a, b = int(a_raw), int(b_raw)
+        if a == b:
+            continue
+        if a > b:
+            a, b = b, a
+        direct.add((a, b))
+        if a not in parent:
+            parent[a] = a
+        if b not in parent:
+            parent[b] = b
+        ra, rb = root(a), root(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    groups: dict[int, list[int]] = {}
+    for x in parent:
+        groups.setdefault(root(x), []).append(x)
+
+    extra_pairs: list[tuple[int, int]] = []
+    groups_3plus = 0
+    largest = 0
+    too_big = 0
+    for g in groups.values():
+        glen = len(g)
+        if glen < 3:
+            continue
+        groups_3plus += 1
+        if glen > largest:
+            largest = glen
+        if glen > max_group:
+            too_big += 1
+            continue
+        g.sort()
+        for i in range(glen):
+            gi = g[i]
+            for j in range(i + 1, glen):
+                pair = (gi, g[j])
+                if pair not in direct:
+                    extra_pairs.append(pair)
+    extra_pairs.sort()
+    return extra_pairs, {
+        "groups_3plus": groups_3plus,
+        "pairs_added": len(extra_pairs),
+        "largest": largest,
+        "too_big": too_big,
+    }
+
+
+def _pairs_to_csr(rows: np.ndarray, cols: np.ndarray, n_rows: int, width: int) -> tuple[np.ndarray, np.ndarray]:
+    """Pack arbitrary integer (row, col) pairs into a deduplicated, row-sorted int32 CSR."""
+    n_rows = int(n_rows)
+    width = max(int(width), 1)
+    if len(rows) == 0 or n_rows == 0:
+        return np.zeros(n_rows + 1, dtype=np.int32), np.zeros(0, dtype=np.int32)
+    r64 = np.asarray(rows, dtype=np.int64)
+    c64 = np.asarray(cols, dtype=np.int64)
+    keys = np.sort(r64 * width + c64)
+    if len(keys) > 1:
+        uniq = np.empty(len(keys), dtype=bool)
+        uniq[0] = True
+        uniq[1:] = keys[1:] != keys[:-1]
+        keys = keys[uniq]
+    out_rows = keys // width
+    out_cols = (keys % width).astype(np.int32)
+    ptr = np.zeros(n_rows + 1, dtype=np.int32)
+    np.cumsum(np.bincount(out_rows, minlength=n_rows), out=ptr[1:])
+    return ptr, out_cols
+
+
+def _join_pairs(
+    a_row: np.ndarray,
+    a_val: np.ndarray,
+    b_row: np.ndarray,
+    b_val: np.ndarray,
+    n_mid: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized relational join: for every (r, x) in A and (x, y) in B -> (r, y)."""
+    if len(a_row) == 0 or len(b_row) == 0:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    order = np.argsort(b_row, kind="stable")
+    b_row_s = b_row[order]
+    b_val_s = b_val[order]
+    cnt = np.bincount(b_row_s, minlength=n_mid)
+    start = np.zeros(n_mid + 1, dtype=np.int64)
+    np.cumsum(cnt, out=start[1:])
+    rep = cnt[a_val]
+    tot = int(rep.sum())
+    if tot == 0:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    own = np.repeat(a_row, rep)
+    base = np.repeat(start[a_val], rep)
+    offsets = np.cumsum(rep) - rep
+    step = np.arange(tot, dtype=np.int64) - np.repeat(offsets, rep)
+    return own, b_val_s[base + step]
+
+
+def symmetrize_edge_csr(
+    ee_ptr: np.ndarray,
+    ee_idx: np.ndarray,
+    num_edges: int,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Ensure edge-edge exclusion CSR is strictly symmetric (eb in row[ea] <=> ea in row[eb]).
+
+    Returns (sym_ptr, sym_idx, added_entries).
+    """
+    ne = int(num_edges)
+    if ne == 0 or len(ee_idx) == 0:
+        return np.zeros(ne + 1, dtype=np.int32), np.zeros(0, dtype=np.int32), 0
+    counts = np.diff(ee_ptr.astype(np.int64))
+    rows = np.repeat(np.arange(ne, dtype=np.int64), counts)
+    cols = ee_idx.astype(np.int64)
+    keep = rows != cols
+    rows, cols = rows[keep], cols[keep]
+    before = len(rows)
+    all_r = np.concatenate([rows, cols])
+    all_c = np.concatenate([cols, rows])
+    sym_ptr, sym_idx = _pairs_to_csr(all_r, all_c, ne, ne)
+    added = int(len(sym_idx) - before)
+    return sym_ptr, sym_idx, max(0, added)
+
+
+def build_contact_exclusion_csr_with_stats(
+    faces_np: np.ndarray,
+    edges_np: np.ndarray,
+    num_verts: int,
+    station_a_idx: np.ndarray,
+    station_a_w: np.ndarray,
+    station_b_idx: np.ndarray,
+    station_b_w: np.ndarray,
+    extra_links: list[tuple[int, int]] | None = None,
+    rings: int = 1,
+    transitive_stitches: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
+    """Vectorized CSR exclusion builder with transitive stitch groups & symmetric EE filter.
+
+    Returns (vt_ptr, vt_idx, ee_ptr, ee_idx, stats).
+    """
+    nv = int(num_verts)
+    faces = np.asarray(faces_np, dtype=np.int64).reshape(-1, 3)
+    edges = np.asarray(edges_np, dtype=np.int64).reshape(-1, 2)
+    nf = len(faces)
+    ne = len(edges)
+
+    # 1. Collect cross-seam & construction stitch links.
+    #    - direct_links: all weighted station vertex cross-pairs (used for 1-hop adjacency exclusion).
+    #    - group_links: point-coincident dominant vertex pairs per station (plus construction extra_links),
+    #      so interpolated 2-vertex seam stations NEVER chain along the length of a seam into one giant group,
+    #      while 3-way / 4-way T/X seam junctions accurately form small 3-6 vertex transitive groups.
+    direct_links: list[tuple[int, int]] = []
+    group_links: list[tuple[int, int]] = []
+    if len(station_a_idx) > 0:
+        sa_i = np.asarray(station_a_idx, dtype=np.int64)
+        sa_w = np.asarray(station_a_w, dtype=np.float64)
+        sb_i = np.asarray(station_b_idx, dtype=np.int64)
+        sb_w = np.asarray(station_b_w, dtype=np.float64)
+        ka = sa_i.shape[1]
+        kb = sb_i.shape[1]
+        for ia in range(ka):
+            ma = sa_w[:, ia] > 1e-6
+            va = sa_i[:, ia]
+            for ib in range(kb):
+                m = ma & (sb_w[:, ib] > 1e-6)
+                vb = sb_i[:, ib]
+                diff = m & (va != vb)
+                if np.any(diff):
+                    for u, v in zip(va[diff].tolist(), vb[diff].tolist()):
+                        direct_links.append((u, v))
+        # Dominant vertex per station side for transitive Union-Find grouping (no along-seam chaining!)
+        dom_a = sa_i[np.arange(len(sa_i)), np.argmax(sa_w, axis=1)]
+        dom_b = sb_i[np.arange(len(sb_i)), np.argmax(sb_w, axis=1)]
+        dom_diff = dom_a != dom_b
+        if np.any(dom_diff):
+            for u, v in zip(dom_a[dom_diff].tolist(), dom_b[dom_diff].tolist()):
+                group_links.append((u, v))
+
+    if extra_links:
+        for va, vb in extra_links:
+            ua, ub = int(va), int(vb)
+            if 0 <= ua < nv and 0 <= ub < nv and ua != ub:
+                direct_links.append((ua, ub))
+                group_links.append((ua, ub))
+
+    group_stats = {"groups_3plus": 0, "pairs_added": 0, "largest": 0, "too_big": 0}
+    transitive_pairs: list[tuple[int, int]] = []
+    if transitive_stitches and group_links:
+        transitive_pairs, group_stats = stitch_group_pairs(group_links, max_group=MAX_STITCH_GROUP)
+
+    # 2. Build vectorized 1-hop adjacency (mesh edges + direct stitch links + transitive stitch groups)
+    adj_u_parts = []
+    adj_v_parts = []
+    if ne > 0:
+        adj_u_parts.append(edges[:, 0])
+        adj_v_parts.append(edges[:, 1])
+    if direct_links:
+        sl_arr = np.asarray(direct_links, dtype=np.int64).reshape(-1, 2)
+        adj_u_parts.append(sl_arr[:, 0])
+        adj_v_parts.append(sl_arr[:, 1])
+    if transitive_pairs:
+        tp_arr = np.asarray(transitive_pairs, dtype=np.int64).reshape(-1, 2)
+        adj_u_parts.append(tp_arr[:, 0])
+        adj_v_parts.append(tp_arr[:, 1])
+
+    self_ids = np.arange(nv, dtype=np.int64)
+    if adj_u_parts:
+        eu = np.concatenate(adj_u_parts)
+        ev = np.concatenate(adj_v_parts)
+        adj_r = np.concatenate([eu, ev, self_ids])
+        adj_c = np.concatenate([ev, eu, self_ids])
+    else:
+        adj_r = self_ids
+        adj_c = self_ids
+
+    # Deduplicate 1-ring adjacency
+    adj_ptr, adj_col_i32 = _pairs_to_csr(adj_r, adj_c, nv, max(nv, 1))
+    adj_row = np.repeat(self_ids, np.diff(adj_ptr.astype(np.int64)))
+    adj_col = adj_col_i32.astype(np.int64)
+
+    # Expand n-ring neighborhood (default rings=1)
+    near_row = adj_row
+    near_col = adj_col
+    for _ in range(max(1, int(rings)) - 1):
+        nr, nc = _join_pairs(near_row, near_col, adj_row, adj_col, nv)
+        n_ptr, n_col_i32 = _pairs_to_csr(nr, nc, nv, max(nv, 1))
+        near_row = np.repeat(self_ids, np.diff(n_ptr.astype(np.int64)))
+        near_col = n_col_i32.astype(np.int64)
+
+    # 3. Vectorized VT exclusion CSR: (v -> near u) join (u -> incident face f)
+    if nf > 0 and nv > 0:
+        fv = faces.ravel()
+        ff = np.repeat(np.arange(nf, dtype=np.int64), 3)
+        vt_r, vt_c = _join_pairs(near_row, near_col, fv, ff, nv)
+        vt_ptr, vt_idx = _pairs_to_csr(vt_r, vt_c, nv, nf)
+    else:
+        vt_ptr = np.zeros(nv + 1, dtype=np.int32)
+        vt_idx = np.zeros(0, dtype=np.int32)
+
+    # 4. Vectorized EE exclusion CSR: (ei -> endpoints u,v) join (u -> near w) join (w -> incident edge ej)
+    if ne > 0 and nv > 0:
+        ev_v = edges.ravel()
+        ev_e = np.repeat(np.arange(ne, dtype=np.int64), 2)
+        e_near_e, e_near_w = _join_pairs(ev_e, ev_v, near_row, near_col, nv)
+        # Deduplicate (edge, near_vertex) before joining with vertex->edge to keep peak memory small
+        en_ptr, en_w_i32 = _pairs_to_csr(e_near_e, e_near_w, ne, nv)
+        en_e = np.repeat(np.arange(ne, dtype=np.int64), np.diff(en_ptr.astype(np.int64)))
+        en_w = en_w_i32.astype(np.int64)
+        ee_r, ee_c = _join_pairs(en_e, en_w, ev_v, ev_e, nv)
+        keep_ee = ee_r != ee_c
+        ee_ptr_raw, ee_idx_raw = _pairs_to_csr(ee_r[keep_ee], ee_c[keep_ee], ne, ne)
+        ee_ptr, ee_idx, sym_added = symmetrize_edge_csr(ee_ptr_raw, ee_idx_raw, ne)
+    else:
+        ee_ptr = np.zeros(ne + 1, dtype=np.int32)
+        ee_idx = np.zeros(0, dtype=np.int32)
+        sym_added = 0
+
+    stats = {
+        **group_stats,
+        "vt_entries": int(len(vt_idx)),
+        "ee_entries": int(len(ee_idx)),
+        "ee_sym_added": int(sym_added),
+    }
+    return vt_ptr, vt_idx, ee_ptr, ee_idx, stats
+
+
 def build_contact_exclusion_csr(
     faces_np: np.ndarray,
     edges_np: np.ndarray,
@@ -865,68 +1160,16 @@ def build_contact_exclusion_csr(
     rings: int = 1,
 ):
     """Build sorted CSR exclusion tables for cloth VT/EE self-contact around rings, seams, darts, pleats & zippers."""
-    adj: list[set[int]] = [set() for _ in range(num_verts)]
-    for u, v in edges_np:
-        u, v = int(u), int(v)
-        adj[u].add(v)
-        adj[v].add(u)
-
-    for row in range(len(station_a_idx)):
-        va_list = [int(station_a_idx[row, k]) for k in range(station_a_idx.shape[1]) if station_a_w[row, k] > 1e-6]
-        vb_list = [int(station_b_idx[row, k]) for k in range(station_b_idx.shape[1]) if station_b_w[row, k] > 1e-6]
-        for va in va_list:
-            for vb in vb_list:
-                if va != vb:
-                    adj[va].add(vb)
-                    adj[vb].add(va)
-
-    if extra_links:
-        for va, vb in extra_links:
-            if 0 <= va < num_verts and 0 <= vb < num_verts and va != vb:
-                adj[va].add(vb)
-                adj[vb].add(va)
-
-    near: list[set[int]] = [{i} for i in range(num_verts)]
-    for _ in range(max(1, rings)):
-        next_near = [set(s) for s in near]
-        for i in range(num_verts):
-            for u in near[i]:
-                next_near[i].update(adj[u])
-        near = next_near
-
-    v_faces: list[list[int]] = [[] for _ in range(num_verts)]
-    for fi, (a, b, c) in enumerate(faces_np):
-        v_faces[int(a)].append(fi)
-        v_faces[int(b)].append(fi)
-        v_faces[int(c)].append(fi)
-
-    vt_ptr = np.zeros(num_verts + 1, dtype=np.int32)
-    vt_chunks = []
-    for v in range(num_verts):
-        ex = set()
-        for u in near[v]:
-            ex.update(v_faces[u])
-        arr = np.array(sorted(ex), dtype=np.int32)
-        vt_chunks.append(arr)
-        vt_ptr[v + 1] = vt_ptr[v] + len(arr)
-    vt_idx = np.concatenate(vt_chunks) if vt_chunks and vt_ptr[-1] > 0 else np.zeros(0, dtype=np.int32)
-
-    v_edges: list[list[int]] = [[] for _ in range(num_verts)]
-    for ei, (u, v) in enumerate(edges_np):
-        v_edges[int(u)].append(ei)
-        v_edges[int(v)].append(ei)
-
-    ne = len(edges_np)
-    ee_ptr = np.zeros(ne + 1, dtype=np.int32)
-    ee_chunks = []
-    for ei, (u, v) in enumerate(edges_np):
-        ex = set()
-        for w in near[int(u)] | near[int(v)]:
-            ex.update(v_edges[w])
-        ex.discard(ei)
-        arr = np.array(sorted(ex), dtype=np.int32)
-        ee_chunks.append(arr)
-        ee_ptr[ei + 1] = ee_ptr[ei] + len(arr)
-    ee_idx = np.concatenate(ee_chunks) if ee_chunks and ee_ptr[-1] > 0 else np.zeros(0, dtype=np.int32)
-
+    vt_ptr, vt_idx, ee_ptr, ee_idx, _ = build_contact_exclusion_csr_with_stats(
+        faces_np,
+        edges_np,
+        num_verts,
+        station_a_idx,
+        station_a_w,
+        station_b_idx,
+        station_b_w,
+        extra_links=extra_links,
+        rings=rings,
+        transitive_stitches=True,
+    )
     return vt_ptr, vt_idx, ee_ptr, ee_idx

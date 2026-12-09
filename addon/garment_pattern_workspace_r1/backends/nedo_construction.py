@@ -5,6 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import numpy as np
+if __package__:
+    from . import compiler_paths as _compiler_paths
+else:
+    import compiler_paths as _compiler_paths
+
+_compiler_paths.apply()
 import warp as wp
 
 wp.set_module_options({"enable_backward": False})

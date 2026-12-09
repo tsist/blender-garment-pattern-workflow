@@ -788,6 +788,9 @@ def run_staged_dressing(
             unfrozen_final=bool(unfreeze_final),
             layer_repulsion_zeroed_in_fine=bool(final_receipt.get("layer_repulsion_zeroed_in_fine", False)),
             final_seam_gaps=final_receipt.get("seam_gaps"),
+            sew_first=final_receipt.get("sew_first"),
+            stitch_groups=final_receipt.get("stitch_groups"),
+            sew_frames_used=final_receipt.get("sew_frames_used", 0),
         )
         scene["gpw_staged_dressing_last"] = json.dumps(summary, ensure_ascii=False)
         return summary

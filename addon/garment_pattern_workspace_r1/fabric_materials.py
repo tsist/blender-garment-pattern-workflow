@@ -377,7 +377,12 @@ def make_fabric_material(
         _set_input(bsdf, "Transmission Weight", 0.0)
 
     ca, cb = hex_rgba(color_a), hex_rgba(color_b)
-    mat.diffuse_color = (0.5 * (ca[0] + cb[0]), 0.5 * (ca[1] + cb[1]), 0.5 * (ca[2] + cb[2]), 1.0)
+    mid_rgba = (0.5 * (ca[0] + cb[0]), 0.5 * (ca[1] + cb[1]), 0.5 * (ca[2] + cb[2]), 1.0)
+    # Keep BSDF Base Color & Roughness default values synchronized with the true dye color
+    # so downstream OBJ/MTL/FBX exporters always emit accurate Kd/Pr instead of 0.8 gray (B-01).
+    _set_input(bsdf, "Base Color", mid_rgba)
+    _set_input(bsdf, "Roughness", float(roughness))
+    mat.diffuse_color = mid_rgba
     mat.roughness = float(roughness)
     mat.metallic = float(metallic)
     mat["gpw_fabric_material"] = True
@@ -385,6 +390,8 @@ def make_fabric_material(
     mat["gpw_weave_pattern"] = str(pattern)
     mat["gpw_color_a"] = str(color_a)
     mat["gpw_color_b"] = str(color_b)
+    if color_hex:
+        mat["gpw_base_color_hex"] = str(color_hex)
     return mat
 
 
@@ -394,22 +401,21 @@ def update_fabric_color(mat: bpy.types.Material, color_hex: str, *, contrast: fl
         raise ValueError("目标材质未启用节点树，无法快速换色。")
     ca_hex, cb_hex = derive_weave_pair(color_hex, contrast=contrast)
     ca, cb = hex_rgba(ca_hex), hex_rgba(cb_hex)
+    mid_rgba = (0.5 * (ca[0] + cb[0]), 0.5 * (ca[1] + cb[1]), 0.5 * (ca[2] + cb[2]), 1.0)
     nt = mat.node_tree
-    updated = False
     for node in nt.nodes:
         if node.type == "MIX" and getattr(node, "data_type", "") == "RGBA":
             if not node.inputs["A"].is_linked and not node.inputs["B"].is_linked:
                 node.inputs["A"].default_value = ca
                 node.inputs["B"].default_value = cb
-                updated = True
                 break
-    if not updated:
-        bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
-        if bsdf is not None:
-            bsdf.inputs["Base Color"].default_value = hex_rgba(color_hex)
-    mat.diffuse_color = (0.5 * (ca[0] + cb[0]), 0.5 * (ca[1] + cb[1]), 0.5 * (ca[2] + cb[2]), 1.0)
+    bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf is not None:
+        bsdf.inputs["Base Color"].default_value = mid_rgba
+    mat.diffuse_color = mid_rgba
     mat["gpw_color_a"] = ca_hex
     mat["gpw_color_b"] = cb_hex
+    mat["gpw_base_color_hex"] = str(color_hex)
     return mat
 
 
@@ -419,6 +425,7 @@ def make_hardware_material(
     color_hex: str = "#6B5636",
     roughness: float = 0.36,
     metallic: float = 0.35,
+    specular: float = 0.45,
     coat: float = 0.15,
 ) -> bpy.types.Material:
     """Create a Cycles/EEVEE Next balanced hardware shader (buttons, antique-brass zippers, snaps).
@@ -441,9 +448,9 @@ def make_hardware_material(
     _set_input(bsdf, "Base Color", rgba)
     _set_input(bsdf, "Roughness", float(roughness))
     _set_input(bsdf, "Metallic", float(metallic))
-    _set_input(bsdf, "Specular IOR Level", 0.45)
+    _set_input(bsdf, "Specular IOR Level", float(specular))
     _set_input(bsdf, "Coat Weight", float(coat))
-    _set_input(bsdf, "Coat Roughness", 0.18)
+    _set_input(bsdf, "Coat Roughness", 0.22)
     mat.diffuse_color = rgba
     mat.roughness = float(roughness)
     mat.metallic = float(metallic)

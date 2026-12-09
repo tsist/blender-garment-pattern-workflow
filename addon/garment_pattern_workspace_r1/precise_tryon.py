@@ -269,7 +269,7 @@ def _submit(scene, standing_only, *, assembly_seconds=None, friction=0., until_s
     from . import gpu_playback
     python = gpu_playback.interpreter()
     if python is None:
-        raise ValueError("尚未找到 NeDO / Warp GPU Python 运行时，请在插件偏好设置中选择包含 Warp 1.20 的 Python。")
+        raise ValueError("尚未找到 NeDO / Warp GPU 运行时，请安装内置 Warp 的完整扩展包，或在扩展偏好设置中选择包含 NVIDIA Warp 的 Python。")
     engine = "nedo"
     preset = getattr(scene, "gpw_nedo_preset", "fine")
     if not standing_only and preset == "interactive":
@@ -334,7 +334,7 @@ def _submit(scene, standing_only, *, assembly_seconds=None, friction=0., until_s
                 motion_at = perf_counter()
                 clip = _motion_clip(scene, source, first, last, fps, body, triangles, root / "motion.npz")
                 motion_sampling_s = perf_counter() - motion_at
-        solver = SolverBackend("nedo", python)
+        solver = SolverBackend("nedo", python, extra_pythonpath=gpu_playback.extra_pythonpath())
         launch_at = perf_counter()
         job = solver.start(solve_geometry, root / "solve", steps=eff_settle + last - first,
                            fps=fps, material=info["material"], motion=clip,
@@ -361,12 +361,45 @@ def _submit(scene, standing_only, *, assembly_seconds=None, friction=0., until_s
     return job
 
 
+def _claim_clean_name(pool, item, desired_name: str, source):
+    """Ensure newly published review datablocks claim their clean canonical name (B-02).
+
+    If an older GPW review scene (e.g. a legacy v0.30 motion scene still named '精算布面')
+    is squatting on `desired_name`, gracefully migrate that legacy review datablock to a
+    descriptive suffix (' · 历史') so the freshly published scene never gets '.001'-'.005'.
+    """
+    if item.name == desired_name:
+        return
+    squatter = pool.get(desired_name)
+    if squatter is None or squatter == item:
+        item.name = desired_name
+        return
+    # Only rename a squatter that is owned by a GPW review scene (never touch arbitrary user assets).
+    is_legacy_review = False
+    if isinstance(squatter, bpy.types.Object):
+        owners = [sc for sc in bpy.data.scenes if squatter.name in sc.objects]
+        is_legacy_review = (not owners) or all(
+            (sc.get(SOURCE) is not None) or (" · 精算动作" in sc.name) or (" · 静立试穿" in sc.name)
+            for sc in owners
+        )
+    elif isinstance(squatter, bpy.types.Mesh):
+        owners = [o for o in bpy.data.objects if o.data == squatter]
+        is_legacy_review = (not owners) or all(
+            o.name.startswith(_REVIEW_DATABLOCK_PREFIXES) for o in owners
+        )
+    if is_legacy_review:
+        squatter.name = f"{desired_name} · 旧审样"
+        item.name = desired_name
+
+
 def _mesh_surface(scene, name, triangles, first, appearance, owned):
     mesh = bpy.data.meshes.new(name)
+    _claim_clean_name(bpy.data.meshes, mesh, name, scene.get(SOURCE))
     owned.append(mesh)
     mesh.from_pydata(first.tolist(), [], triangles.tolist())
     mesh.update()
     obj = bpy.data.objects.new(name, mesh)
+    _claim_clean_name(bpy.data.objects, obj, name, scene.get(SOURCE))
     owned.append(obj)
     scene.collection.objects.link(obj)
     _apply_appearance(obj, appearance, owned)
@@ -453,7 +486,8 @@ def _publish_seam_display(task, report, start, positions, cloth, review, source_
 
         def create_surface(name, triangles, points, appearance, artifacts):
             contact.preflight(name, points, triangles)
-            return _mesh_surface(review, name, triangles, points, appearance, artifacts)
+            eff_name = name if task["clip"] is None else f"{name} · 动作"
+            return _mesh_surface(review, eff_name, triangles, points, appearance, artifacts)
 
         frame = start + index
         display = seam_display.publish(task["seam_plan"], reference, cloth, frame, create_surface, auxiliary)
@@ -518,8 +552,12 @@ def _publish_fasteners(source, review, geometry, positions, start_frame, static,
         # Build a standalone copy of button mesh with baked diameter scale (avoids unapplied scale warnings!)
         diameter = max(float(rec.get("size_mm", 11.0)) * 0.001, 0.004)
         foot = max(float(rec.get("stem_mm", 1.5)) * 0.001, 0.0008)
+        tag = "" if static else "动作 · "
+        b_mname = f"纽扣网格 · {tag}{rec.get('name', fid)}"
+        b_oname = f"纽扣 · {tag}{rec.get('name', fid)}"
         bmesh = btn_mesh_template.copy()
-        bmesh.name = f"纽扣网格 · {rec.get('name', fid)}"
+        bmesh.name = b_mname
+        _claim_clean_name(bpy.data.meshes, bmesh, b_mname, source)
         bmesh.transform(Matrix.Diagonal((diameter, diameter, diameter, 1.0)))
         if len(bmesh.polygons):
             bmesh.polygons.foreach_set("use_smooth", [True] * len(bmesh.polygons))
@@ -527,7 +565,8 @@ def _publish_fasteners(source, review, geometry, positions, start_frame, static,
         thickness.ensure_box_uv(bmesh)
         bmesh.update()
         owned.append(bmesh)
-        obj = bpy.data.objects.new(f"纽扣 · {rec.get('name', fid)}", bmesh)
+        obj = bpy.data.objects.new(b_oname, bmesh)
+        _claim_clean_name(bpy.data.objects, obj, b_oname, source)
         obj.rotation_mode = "QUATERNION"
         review.collection.objects.link(obj)
         owned.append(obj)
@@ -649,14 +688,19 @@ def _publish_zippers(source, review, geometry_data, positions, start_frame, stat
         v0, f0 = _eval_frame(fi0)
         if not v0 or not f0:
             continue
-        zmesh = bpy.data.meshes.new(f"拉链网格 · {zid}")
+        tag = "" if static else "动作 · "
+        z_mname = f"拉链网格 · {tag}{zid}"
+        z_oname = f"拉链 · {tag}{zid}"
+        zmesh = bpy.data.meshes.new(z_mname)
+        _claim_clean_name(bpy.data.meshes, zmesh, z_mname, source)
         zmesh.from_pydata(v0, [], f0)
         zmesh.materials.append(zmat)
         from . import thickness
         thickness.ensure_box_uv(zmesh)
         zmesh.update()
         owned.append(zmesh)
-        zobj = bpy.data.objects.new(f"拉链 · {zid}", zmesh)
+        zobj = bpy.data.objects.new(z_oname, zmesh)
+        _claim_clean_name(bpy.data.objects, zobj, z_oname, source)
         review.collection.objects.link(zobj)
         owned.append(zobj)
         if not static and len(positions) > 1:
@@ -680,8 +724,14 @@ def _publish_zippers(source, review, geometry_data, positions, start_frame, stat
     return published
 
 
+_REVIEW_DATABLOCK_PREFIXES = (
+    "精算布面", "静立人台", "动作人台", "成衣 · 缝边展示", "试穿缝边 · 原生净边",
+    "纽扣 · ", "纽扣网格 · ", "拉链 · ", "拉链网格 · ", "明线 · ", "明线网格 · ",
+)
+
+
 def _cleanup_stale_review_scenes(source, static):
-    """Remove superseded review scenes for this garment so .blend files never accumulate .001/.002 bloat."""
+    """Remove superseded review scenes & orphaned datablocks so repeated publishes never emit .001 suffixes (B-02)."""
     suffix = " · 静立试穿" if static else " · 精算动作"
     prefix = source.name + suffix
     key = STATIC_RESULT if static else RESULT
@@ -690,16 +740,43 @@ def _cleanup_stale_review_scenes(source, static):
     for sc in list(bpy.data.scenes):
         if sc == source:
             continue
-        is_owned = (sc == prev) or (sc.get(SOURCE) == source and sc.name.startswith(prefix)) or sc.name.startswith(prefix + ".")
+        is_owned = (
+            (sc == prev)
+            or (sc.get(SOURCE) == source and sc.name.startswith(prefix))
+            or sc.name.startswith(prefix + ".")
+        )
         if is_owned:
             stale.append(sc)
+    if key in source:
+        del source[key]
+    stale_set = set(stale)
+    for sc in list(bpy.data.scenes):
+        if sc not in stale_set and sc.get("gpw_refit_parent_review") in stale_set:
+            del sc["gpw_refit_parent_review"]
+
+    objs, meshes, actions, node_groups, mats = [], [], [], [], []
     for sc in stale:
         for window in bpy.context.window_manager.windows:
             if window.scene == sc:
                 window.scene = source
-        objs = list(sc.collection.objects)
-        meshes = [o.data for o in objs if o.data is not None]
-        for o in objs:
+        sc_objs = list(sc.objects)
+        objs.extend(sc_objs)
+        for o in sc_objs:
+            if o.data is not None:
+                meshes.append(o.data)
+                if getattr(o.data, "shape_keys", None) is not None and o.data.shape_keys.animation_data is not None:
+                    act = o.data.shape_keys.animation_data.action
+                    if act is not None:
+                        actions.append(act)
+                for mt in getattr(o.data, "materials", ()):
+                    if mt is not None and mt.name.endswith(" · 对象色"):
+                        mats.append(mt)
+            if o.animation_data is not None and o.animation_data.action is not None:
+                actions.append(o.animation_data.action)
+            for mod in getattr(o, "modifiers", ()):
+                if mod.type == "NODES" and mod.node_group is not None:
+                    node_groups.append(mod.node_group)
+        for o in list(sc.collection.objects):
             try:
                 sc.collection.objects.unlink(o)
             except RuntimeError:
@@ -708,10 +785,24 @@ def _cleanup_stale_review_scenes(source, static):
             bpy.data.scenes.remove(sc)
         except ReferenceError:
             pass
-        for item in objs + meshes:
+
+    for bucket in (objs, meshes, actions, node_groups, mats):
+        for item in bucket:
             try:
                 if item.users == 0:
                     bpy.data.batch_remove(ids=[item])
+            except ReferenceError:
+                pass
+
+    # Purge any zero-user leftover review datablocks so new objects take clean canonical names.
+    for pool in (bpy.data.objects, bpy.data.meshes, bpy.data.node_groups):
+        orphans = [
+            it for it in list(pool)
+            if it.users == 0 and it.name.startswith(_REVIEW_DATABLOCK_PREFIXES)
+        ]
+        if orphans:
+            try:
+                bpy.data.batch_remove(ids=orphans)
             except ReferenceError:
                 pass
 
@@ -737,7 +828,8 @@ def _publish(task, positions, report, substeps):
         review.render.fps = int(report["fps"])
         review.render.fps_base = 1.
         cloth_look, skin_look = task["appearance"]
-        cloth = _surface(review, "精算布面", cloth_tri, iter(frames), cloth_look, owned)
+        cloth_name = "精算布面" if static else "精算布面 · 动作"
+        cloth = _surface(review, cloth_name, cloth_tri, iter(frames), cloth_look, owned)
         review[SOURCE] = source
         receipt = dict(source=task["source"], revision=task["revision"],
             first=task["first"], last=task["last"], settle_frames=task["settle"],
@@ -812,7 +904,16 @@ def _publish(task, positions, report, substeps):
             receipt["preset"] = report.get("preset")
             if "seam_gaps" in report:
                 receipt["seam_gaps"] = report["seam_gaps"]
-            for lk in ("layer_repulsion_zeroed_in_fine", "layer_repulsion_zeroed_in_motion", "final_layer_alpha"):
+            for lk in (
+                "layer_repulsion_zeroed_in_fine",
+                "layer_repulsion_zeroed_in_motion",
+                "final_layer_alpha",
+                "sew_frames_used",
+                "frames_written",
+                "setup_s",
+                "solve_s",
+                "compiler_paths",
+            ):
                 if lk in report:
                     receipt[lk] = report[lk]
         if "contact" in report:
@@ -869,6 +970,15 @@ def _publish(task, positions, report, substeps):
         review["gpw_precise_receipt"] = json.dumps(receipt, ensure_ascii=False)
         review.frame_set(review.frame_end if static else join)
         source[STATIC_RESULT if static else RESULT] = review
+        if static:
+            try:
+                from . import garment_measure
+                ease_rep = garment_measure.measure_garment_ease(source, target="static", mode="tape")
+                receipt["garment_ease"] = ease_rep.get("ease_by_key")
+                review["gpw_precise_receipt"] = json.dumps(receipt, ensure_ascii=False)
+            except Exception as _ease_exc:
+                receipt["garment_ease_error"] = str(_ease_exc)
+                review["gpw_precise_receipt"] = json.dumps(receipt, ensure_ascii=False)
         return review
     except BaseException:
         bpy.data.batch_remove(ids=owned)

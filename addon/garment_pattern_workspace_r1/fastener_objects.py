@@ -497,11 +497,13 @@ def _zipper_metal_material():
     from . import fabric_materials
     name = '服装 · 金属拉链材质'
     mat = bpy.data.materials.get(name)
-    if mat is None:
+    if mat is None or int(mat.get('gpw_zipper_shader_v', 0)) < 2:
+        # B-03 calibrated satin antique-brass: balanced luminance & specular across Cycles and EEVEE Next.
         mat = fabric_materials.make_hardware_material(
-            name, color_hex='#5A4626', roughness=0.38, metallic=0.38, coat=0.14,
+            name, color_hex='#7A633E', roughness=0.43, metallic=0.28, specular=0.42, coat=0.06,
         )
         mat[MARK] = 'ZIPPER_MAT'
+        mat['gpw_zipper_shader_v'] = 2
     return mat
 
 

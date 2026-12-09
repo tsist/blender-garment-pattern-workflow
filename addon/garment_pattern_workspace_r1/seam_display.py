@@ -324,7 +324,8 @@ def _appearance(patches, owned):
 
 
 def _follow_cloth(surface, cloth, source_indices, start_frame, owned):
-    group = bpy.data.node_groups.new("试穿缝边 · 原生净边", "GeometryNodeTree")
+    ng_name = "试穿缝边 · 原生净边 · 动作" if "动作" in cloth.name else "试穿缝边 · 原生净边"
+    group = bpy.data.node_groups.new(ng_name, "GeometryNodeTree")
     owned.append(group)
     for direction in ("INPUT", "OUTPUT"):
         group.interface.new_socket(name="Geometry", in_out=direction, socket_type="NodeSocketGeometry")

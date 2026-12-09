@@ -15,12 +15,12 @@ from pathlib import Path
 from time import perf_counter
 
 import numpy as np
-import warp as wp
 
 if __package__:
-    from .fabric_data import coefficients
+    from . import compiler_paths as _compiler_paths
+    from .fabric_data import coefficients, hysteresis_parameters
     from .nedo_collision import (
-        build_contact_exclusion_csr,
+        build_contact_exclusion_csr_with_stats,
         build_face_edge_aabbs,
         build_mesh_edges_and_hinges,
         contact_potential,
@@ -43,10 +43,12 @@ if __package__:
     )
     from .nedo_network import WarpLearnedOptimizer
     from .nedo_weights import DEFAULT_CHECKPOINT
+    from .sew_first import GarmentHold, PieceSewing
 else:
-    from fabric_data import coefficients
+    import compiler_paths as _compiler_paths
+    from fabric_data import coefficients, hysteresis_parameters
     from nedo_collision import (
-        build_contact_exclusion_csr,
+        build_contact_exclusion_csr_with_stats,
         build_face_edge_aabbs,
         build_mesh_edges_and_hinges,
         contact_potential,
@@ -69,8 +71,16 @@ else:
     )
     from nedo_network import WarpLearnedOptimizer
     from nedo_weights import DEFAULT_CHECKPOINT
+    from sew_first import GarmentHold, PieceSewing
+
+_compiler_paths.apply()
+import warp as wp
 
 wp.set_module_options({"enable_backward": False})
+
+_PI = wp.constant(3.141592653589793)
+_TWO_PI = wp.constant(6.283185307179586)
+_COMP_BAND = wp.constant(0.03)
 
 PRESETS = {
     "interactive": dict(substeps=4, iterations=4, body_every_iter=False, query_radius=0.0075),
@@ -121,6 +131,7 @@ def _predict_step_kernel(
     prev_vel: wp.array[wp.vec3],
     pinned: wp.array[wp.int32],
     v_narrow: wp.array[wp.int32],
+    v_grav_mask: wp.array[float],
     body_pts: wp.array[wp.vec3],
     body_mot: wp.array[wp.vec3],
     body_radii: wp.array[float],
@@ -156,7 +167,8 @@ def _predict_step_kernel(
                     w = (0.94 if v_narrow[i] != 0 else 0.84) * prox
                 inert = p + (1.0 - w) * (vel_scale * v) + w * bm
     inertial_out[i] = inert
-    dy = wp.clamp((prev_vel[i][1] - v[1]) * dt, 0.0, gravity_step)
+    g_step = gravity_step * v_grav_mask[i]
+    dy = wp.clamp((prev_vel[i][1] - v[1]) * dt, 0.0, g_step)
     target_out[i] = wp.vec3(inert[0], inert[1] - dy, inert[2])
 
 
@@ -348,6 +360,7 @@ def _vertex_gradient_kernel(
     current: wp.array[wp.vec3],
     mass: wp.array[float],
     pinned: wp.array[wp.int32],
+    v_grav_mask: wp.array[float],
     dt: float,
     gravity: float,
     body_pts: wp.array[wp.vec3],
@@ -368,7 +381,7 @@ def _vertex_gradient_kernel(
         return
     inv_dt2 = 1.0 / (dt * dt)
     total = mass[i] * (x[i] - inertial[i]) * inv_dt2
-    total = wp.vec3(total[0], total[1] + gravity * mass[i], total[2])
+    total = wp.vec3(total[0], total[1] + gravity * v_grav_mask[i] * mass[i], total[2])
     bk = v_body_k[i]
     if body_pts.shape[0] > 0 and bk > 0.0:
         n = body_nrm[i]
@@ -393,6 +406,25 @@ def _normal_deriv(normal: wp.vec3, length: float, gradient: wp.vec3) -> wp.vec3:
     return (gradient - normal * wp.dot(normal, gradient)) / length
 
 
+@wp.func
+def _wrap_pi(a: float) -> float:
+    if a > _PI:
+        a = a - _TWO_PI
+    elif a < -_PI:
+        a = a + _TWO_PI
+    return a
+
+
+@wp.func
+def _comp_soften(length_val: float, comp_ratio: float) -> float:
+    """Smooth C1 Baraff-Witkin compression softening below unit stretch (1.0)."""
+    if length_val >= 1.0 or comp_ratio >= 0.999:
+        return 1.0
+    t = wp.clamp((length_val - (1.0 - _COMP_BAND)) / _COMP_BAND, 0.0, 1.0)
+    s = t * t * (3.0 - 2.0 * t)
+    return comp_ratio + (1.0 - comp_ratio) * s
+
+
 @wp.kernel
 def _elasticity_gradient_kernel(
     x: wp.array[wp.vec3],
@@ -400,9 +432,15 @@ def _elasticity_gradient_kernel(
     dm_inv: wp.array3d[float],
     area: wp.array[float],
     face_mem: wp.array[wp.vec3],
+    face_comp_ratio: wp.array[float],
     hinges: wp.array2d[wp.int32],
     bend_weight: wp.array[float],
     rest_angle: wp.array[float],
+    hinge_stuck: wp.array[float],
+    hinge_yield: wp.array[float],
+    hinge_hyst_w: wp.array[float],
+    hinge_hyst_active: wp.array[float],
+    hyst_global_scale: float,
     grad_out: wp.array[wp.vec3],
 ):
     idx = wp.tid()
@@ -418,9 +456,12 @@ def _elasticity_gradient_kernel(
         f1 = a * dm01 + b * dm11
         ar = area[idx]
         m = face_mem[idx]
-        kw, kf, ks = m[0], m[1], m[2]
+        cr = face_comp_ratio[idx]
         l0 = wp.max(wp.length(f0), 1.0e-8)
         l1 = wp.max(wp.length(f1), 1.0e-8)
+        kw = m[0] * _comp_soften(l0, cr)
+        kf = m[1] * _comp_soften(l1, cr)
+        ks = m[2]
         dot01 = wp.dot(f0, f1)
         p0 = ar * (kw * (l0 - 1.0) * (f0 / l0) + ks * dot01 * f1)
         p1 = ar * (kf * (l1 - 1.0) * (f1 / l1) + ks * dot01 * f0)
@@ -438,19 +479,59 @@ def _elasticity_gradient_kernel(
         al, bl, el = wp.length(first), wp.length(second), wp.length(edge)
         if al >= 1.0e-6 and bl >= 1.0e-6 and el >= 1.0e-6:
             n1, n2, tan = first / al, second / bl, edge / el
-            cr = wp.cross(n1, n2)
-            cos_a, sin_a = wp.dot(n1, n2), wp.dot(tan, cr)
-            ang = wp.atan2(sin_a, cos_a) - rest_angle[idx]
-            scale = bend_weight[idx] * ang / wp.max(cos_a * cos_a + sin_a * sin_a, 1.0e-12)
+            cr_n = wp.cross(n1, n2)
+            cos_a, sin_a = wp.dot(n1, n2), wp.dot(tan, cr_n)
+            theta = wp.atan2(sin_a, cos_a)
+            ang = theta - rest_angle[idx]
+            moment = bend_weight[idx] * ang
+            h_act = hinge_hyst_active[idx] * hyst_global_scale
+            if h_act > 0.0:
+                hw = hinge_hyst_w[idx]
+                if hw > 0.0:
+                    y_lim = hinge_yield[idx]
+                    d_h = _wrap_pi(theta - hinge_stuck[idx])
+                    moment += hw * h_act * wp.clamp(d_h, -y_lim, y_lim)
+            scale = moment / wp.max(cos_a * cos_a + sin_a * sin_a, 1.0e-12)
             dc, ds = -sin_a * scale, cos_a * scale
             g1 = _normal_deriv(n1, al, dc * n2 + ds * wp.cross(n2, tan))
             g2 = _normal_deriv(n2, bl, dc * n1 + ds * wp.cross(tan, n1))
-            ge = _normal_deriv(tan, el, ds * cr)
+            ge = _normal_deriv(tan, el, ds * cr_n)
             ga, gb, gc, gd = wp.cross(vb, g1), wp.cross(g1, va), wp.cross(vd, g2), wp.cross(g2, vc)
             wp.atomic_add(grad_out, h0, -ga - gb)
             wp.atomic_add(grad_out, h1, -gc - gd)
             wp.atomic_add(grad_out, h2, ga + gd - ge)
             wp.atomic_add(grad_out, h3, gb + gc + ge)
+
+
+@wp.kernel
+def _update_bend_hysteresis_kernel(
+    x: wp.array[wp.vec3],
+    hinges: wp.array2d[wp.int32],
+    hinge_yield: wp.array[float],
+    hinge_hyst_active: wp.array[float],
+    hinge_stuck: wp.array[float],
+):
+    """Post-substep 1D Coulomb dry-friction slip update for KES bending hysteresis."""
+    idx = wp.tid()
+    h0, h1, h2, h3 = hinges[idx, 0], hinges[idx, 1], hinges[idx, 2], hinges[idx, 3]
+    x0, x1, x2, x3 = x[h0], x[h1], x[h2], x[h3]
+    first = wp.cross(x2 - x0, x3 - x0)
+    second = wp.cross(x3 - x1, x2 - x1)
+    edge = x3 - x2
+    al, bl, el = wp.length(first), wp.length(second), wp.length(edge)
+    if al < 1.0e-6 or bl < 1.0e-6 or el < 1.0e-6:
+        return
+    n1, n2, tan = first / al, second / bl, edge / el
+    theta = wp.atan2(wp.dot(tan, wp.cross(n1, n2)), wp.dot(n1, n2))
+    if hinge_hyst_active[idx] <= 0.0:
+        hinge_stuck[idx] = theta
+        return
+    y_lim = hinge_yield[idx]
+    d = _wrap_pi(theta - hinge_stuck[idx])
+    if d > y_lim:
+        hinge_stuck[idx] = _wrap_pi(theta - y_lim)
+    elif d < -y_lim:
+        hinge_stuck[idx] = _wrap_pi(theta + y_lim)
 
 
 @wp.kernel
@@ -466,6 +547,7 @@ def _stitch_and_pin_gradient_kernel(
     assembly_progress: float,
     offset_scale: float,
     stitch_ramp_scale: float,
+    seam_cap_m: float,
     pin_idx: wp.array2d[wp.int32],
     pin_w: wp.array2d[float],
     pin_target: wp.array[wp.vec3],
@@ -495,6 +577,10 @@ def _stitch_and_pin_gradient_kernel(
             pa = wa0 * x[a0] + wa1 * x[a1]
             pb = wb0 * x[b0] + wb1 * x[b1]
             gap = (pa - pb) - off_s * st_offsets[row]
+            if seam_cap_m > 0.0:
+                glen = wp.length(gap)
+                if glen > seam_cap_m and glen > 1.0e-8:
+                    gap = gap * (seam_cap_m / glen)
             f = stage_k * gap
             if wa0 != 0.0:
                 wp.atomic_add(grad_out, a0, wa0 * f)
@@ -809,6 +895,11 @@ class PureWarpNeDOSolver:
         assembly_seconds: float = 0.6,
         automatic_pin_release: bool = True,
         ground: bool = False,
+        sew_first: bool = True,
+        sew_gap_mm: float = 3.5,
+        sew_max_frames: int = 72,
+        enable_bend_hysteresis: bool = True,
+        enable_compression_softening: bool = True,
         checkpoint_path: str | Path | None = None,
         device: str = "cuda:0",
     ):
@@ -825,6 +916,11 @@ class PureWarpNeDOSolver:
         self.query_radius = min(self.base_query_radius, 0.0065)
         self.dt = 1.0 / (self.fps * self.substeps)
         self.enable_dat = bool(enable_dat)
+        self.sew_first_enabled = bool(sew_first)
+        self.sew_gap_mm = float(sew_gap_mm)
+        self.sew_max_frames = max(1, int(sew_max_frames))
+        self.enable_bend_hysteresis = bool(enable_bend_hysteresis)
+        self.enable_compression_softening = bool(enable_compression_softening)
         self.stitch_k_full = float(stitch_k)
         self.pin_k_full = float(pin_k)
         self.body_k = float(body_k)
@@ -881,6 +977,7 @@ class PureWarpNeDOSolver:
         dm_inv = np.linalg.inv(dm).astype(np.float32)
 
         densities, membrane, bend = coefficients(data, material)
+        piece_yield_rad, piece_hyst_ratio, piece_comp_ratio = hysteresis_parameters(data, material)
         face_pieces = piece_id[tris[:, 0]]
         nv = len(x0_y)
         self.nv = nv
@@ -918,7 +1015,11 @@ class PureWarpNeDOSolver:
             piece_frozen = np.asarray(data["piece_frozen"], dtype=np.int32)
         else:
             piece_frozen = np.zeros(n_pieces, dtype=np.int32)
+        self.n_pieces = n_pieces
+        self.user_frozen_pieces_np = (piece_frozen != 0).astype(bool)
         pinned_hard = piece_frozen[piece_id].astype(np.int32)
+        self.user_pinned_np = pinned_hard.copy()
+        self.hold_mask_np = np.zeros(nv, dtype=np.int32)
         self.pinned_hard_np = pinned_hard.copy()
 
         # Area per vertex for AreaGrip brush weighting
@@ -974,9 +1075,18 @@ class PureWarpNeDOSolver:
         mem_scale = np.minimum(1.0, mem_cap / np.maximum(mem_peak, 1e-8)).astype(np.float32)
         face_mem = (face_mem * mem_scale[:, None]).astype(np.float32)
 
+        # Per-face C1 compression softening ratio (bonded/stiffened faces stay crisp >= 0.78)
+        if self.enable_compression_softening and self.nf > 0:
+            raw_comp = piece_comp_ratio[face_pieces].astype(np.float32)
+            stiff_mask = f_bond_mem > 1.25
+            face_comp_ratio = np.where(stiff_mask, np.maximum(raw_comp, 0.78), raw_comp).astype(np.float32)
+        else:
+            face_comp_ratio = np.ones(self.nf, dtype=np.float32)
+
         if self.nh > 0:
             h_len = np.linalg.norm(chart[hinges[:, 3]] - chart[hinges[:, 2]], axis=1).astype(np.float32)
             h_pieces = piece_id[hinges[:, 2]]
+            self.hinge_pieces_np = h_pieces.astype(np.int32)
             # Map per-face bonding/strengthen bend scale onto hinges via vertex average
             v_bend_acc = np.zeros(nv, dtype=np.float32)
             v_bend_cnt = np.zeros(nv, dtype=np.float32)
@@ -994,9 +1104,54 @@ class PureWarpNeDOSolver:
             bend_cap = (cap_mult * h_inert * (h_len * h_len)).astype(np.float32)
             bend_w = np.minimum(raw_bend_w, np.maximum(bend_cap, 1e-6)).astype(np.float32)
             rest_ang = cplan.hinge_rest_angle.astype(np.float32)
+            # Strengthen current-drape invariant: hardened pieces lock bending around their CURRENT 3D draped
+            # dihedral angles (never spring back flat!) unless an explicit crease/pleat rest angle is set.
+            if "piece_strengthened" in data and len(data["piece_strengthened"]) == n_pieces:
+                p_str = np.asarray(data["piece_strengthened"], dtype=np.int32)
+                h_str_mask = (p_str[h_pieces] != 0) & (is_creased < 0.5)
+                if np.any(h_str_mask):
+                    hs = hinges[h_str_mask]
+                    va = x0_y[hs[:, 2]] - x0_y[hs[:, 0]]
+                    vb = x0_y[hs[:, 3]] - x0_y[hs[:, 0]]
+                    vc = x0_y[hs[:, 3]] - x0_y[hs[:, 1]]
+                    vd = x0_y[hs[:, 2]] - x0_y[hs[:, 1]]
+                    n1 = np.cross(va, vb)
+                    n2 = np.cross(vc, vd)
+                    ed = x0_y[hs[:, 3]] - x0_y[hs[:, 2]]
+                    l1 = np.linalg.norm(n1, axis=1, keepdims=True)
+                    l2 = np.linalg.norm(n2, axis=1, keepdims=True)
+                    le = np.linalg.norm(ed, axis=1, keepdims=True)
+                    ok_h = (l1[:, 0] > 1e-6) & (l2[:, 0] > 1e-6) & (le[:, 0] > 1e-6)
+                    if np.any(ok_h):
+                        u1 = n1[ok_h] / l1[ok_h]
+                        u2 = n2[ok_h] / l2[ok_h]
+                        te = ed[ok_h] / le[ok_h]
+                        sin_h = np.sum(te * np.cross(u1, u2), axis=1)
+                        cos_h = np.sum(u1 * u2, axis=1)
+                        cur_theta = np.arctan2(sin_h, cos_h).astype(np.float32)
+                        idx_ok = np.flatnonzero(h_str_mask)[ok_h]
+                        rest_ang[idx_ok] = cur_theta
+            # KES bending hysteresis: bounded dry-friction torque capped safely within stability envelope
+            if self.enable_bend_hysteresis:
+                h_yield = piece_yield_rad[h_pieces].astype(np.float32)
+                raw_hyst_w = (bend_w * piece_hyst_ratio[h_pieces]).astype(np.float32)
+                # Suppress hysteresis on explicitly pressed/creased pleats so crisp rest angle dominates
+                raw_hyst_w = np.where(is_creased > 0.5, raw_hyst_w * 0.25, raw_hyst_w)
+                hyst_cap = (0.45 * h_inert * (h_len * h_len)).astype(np.float32)
+                h_hyst_w = np.minimum(raw_hyst_w, np.maximum(hyst_cap, 1e-7)).astype(np.float32)
+            else:
+                h_yield = np.full(self.nh, 0.10, dtype=np.float32)
+                h_hyst_w = np.zeros(self.nh, dtype=np.float32)
+            h_stuck = rest_ang.copy()
+            h_hyst_active = np.ones(self.nh, dtype=np.float32) if self.enable_bend_hysteresis else np.zeros(self.nh, dtype=np.float32)
         else:
+            self.hinge_pieces_np = np.zeros(0, dtype=np.int32)
             bend_w = np.zeros(0, dtype=np.float32)
             rest_ang = np.zeros(0, dtype=np.float32)
+            h_yield = np.zeros(0, dtype=np.float32)
+            h_hyst_w = np.zeros(0, dtype=np.float32)
+            h_stuck = np.zeros(0, dtype=np.float32)
+            h_hyst_active = np.zeros(0, dtype=np.float32)
 
         med_inert = float(np.median(v_inert)) if nv else 1.0
         # Per-piece median inertia preserves full boundary/corner stiffness on uniform meshes while
@@ -1092,10 +1247,63 @@ class PureWarpNeDOSolver:
         self.has_avatar_pins = bool(has_body and np.any(self.pin_mode_np == 2))
         pin_bface, pin_bbary, pin_boff = _bind_avatar_pins(pin_target, self.pin_mode_np, body_y, body_tris)
 
-        # Stitch + dart + pleat + zipper self-contact exclusion CSR
-        vt_ptr, vt_idx, ee_ptr, ee_idx = build_contact_exclusion_csr(
+        # Stitch + dart + pleat + zipper self-contact exclusion CSR (vectorized, transitive Union-Find, symmetric EE)
+        vt_ptr, vt_idx, ee_ptr, ee_idx, excl_stats = build_contact_exclusion_csr_with_stats(
             tris, cloth_edges, nv, st_a_idx, st_a_w, st_b_idx, st_b_w,
-            extra_links=cplan.extra_exclusion_links, rings=1,
+            extra_links=cplan.extra_exclusion_links, rings=1, transitive_stitches=True,
+        )
+        self.exclusion_stats = dict(excl_stats)
+        self.construction_summary["stitch_groups"] = dict(excl_stats)
+        self.construction_summary["bend_hysteresis"] = bool(self.enable_bend_hysteresis)
+        self.construction_summary["compression_softening"] = bool(self.enable_compression_softening)
+
+        # sew_first (zero-gravity sewing) + GarmentHold (auto-freeze dressed pieces on single-piece refit)
+        self.piece_sewing: PieceSewing | None = None
+        self.garment_hold: GarmentHold | None = None
+        self._sew_first_active = bool(self.sew_first_enabled and self.n_st > 0 and self.assembly_seconds > 0.0)
+        self._sew_grace_frames = 2
+        self._sew_grav_ramp_frames = 8
+        self._sew_started_open = False
+        self._piece_sewn_frame_np = np.full(n_pieces, -100, dtype=np.int64)
+        self._v_grav_mask_np = np.ones(nv, dtype=np.float32)
+        if self._sew_first_active:
+            self.piece_sewing = PieceSewing(
+                piece_id,
+                n_pieces,
+                station_a_idx=st_a_idx,
+                station_a_w=st_a_w,
+                station_b_idx=st_b_idx,
+                station_b_w=st_b_w,
+                station_stage=st_stage,
+                gap_mm=self.sew_gap_mm,
+                max_frames=self.sew_max_frames,
+                stall_frames=16,
+                stall_mm=0.5,
+            )
+            self.garment_hold = GarmentHold(nv, stall_frames=20, stall_mm=0.5)
+            # Initial frame-0 classification (distinguishes already-dressed refit vs fresh from-scratch)
+            self.piece_sewing.step(0, x0_y)
+            floating0 = self.piece_sewing.floating()
+            self._sew_started_open = bool(np.any(floating0))
+            if self._sew_started_open:
+                self._piece_sewn_frame_np = np.where(floating0, -1, -100).astype(np.int64)
+                self._v_grav_mask_np = np.where(floating0[piece_id], 0.0, 1.0).astype(np.float32)
+                if self.nh > 0:
+                    h_hyst_active = np.where(
+                        floating0[self.hinge_pieces_np], 0.0, h_hyst_active
+                    ).astype(np.float32)
+                hold_res = self.garment_hold.update(
+                    0, floating0, self.user_frozen_pieces_np, piece_id, self.piece_sewing.last_widest_mm
+                )
+                if hold_res is not None:
+                    _, on_mask, _ = hold_res
+                    self.hold_mask_np = on_mask.astype(np.int32)
+                    self.pinned_hard_np = np.bitwise_or(self.user_pinned_np, self.hold_mask_np).astype(np.int32)
+                    pinned_hard = self.pinned_hard_np.copy()
+            else:
+                self._sew_first_active = False
+        self.construction_summary["sew_first"] = (
+            self.piece_sewing.summary() if self.piece_sewing is not None else {"mode": "disabled", "all_sewn": True}
         )
 
         # Joint (cloth + body) topology for BodyDAT
@@ -1116,9 +1324,16 @@ class PureWarpNeDOSolver:
         self.area_wp = wp.array(face_area, dtype=float, device=device)
         self.mass_wp = wp.array(vmass, dtype=float, device=device)
         self.face_mem_wp = wp.array(face_mem, dtype=wp.vec3, device=device)
+        self.face_comp_ratio_wp = wp.array(face_comp_ratio, dtype=float, device=device)
         self.hinges_wp = wp.array(hinges, dtype=wp.int32, device=device)
         self.bend_w_wp = wp.array(bend_w, dtype=float, device=device)
         self.rest_ang_wp = wp.array(rest_ang, dtype=float, device=device)
+        self.hinge_stuck_wp = wp.array(h_stuck, dtype=float, device=device)
+        self.hinge_yield_wp = wp.array(h_yield, dtype=float, device=device)
+        self.hinge_hyst_w_wp = wp.array(h_hyst_w, dtype=float, device=device)
+        self.hinge_hyst_active_wp = wp.array(h_hyst_active, dtype=float, device=device)
+        self._hinge_hyst_active_np = h_hyst_active.copy()
+        self.v_grav_mask_wp = wp.array(self._v_grav_mask_np, dtype=float, device=device)
         base_radii_np = np.full(nv, base_body_rad, dtype=np.float32)
         self.base_body_radii_wp = wp.array(base_radii_np, dtype=float, device=device)
         self.layered_body_radii_wp = wp.array(cplan.vertex_body_radius, dtype=float, device=device)
@@ -1208,8 +1423,15 @@ class PureWarpNeDOSolver:
         self.grad_wp = wp.zeros(nv, dtype=wp.vec3, device=device)
         self.upd_wp = wp.zeros(nv, dtype=wp.vec3, device=device)
 
-        # Live 3D mouse grab (AreaGrip) buffers
+        # Live 3D mouse grab (AreaGrip) buffers + Ctrl+Alt pull-through & Ctrl+Shift length-preserving untangle brush
         self.grip_active = False
+        self.grip_pull_through = False
+        self.grip_untangle = False
+        self._cloth_edges_np = cloth_edges.copy()
+        self._rest_edge_len_np = (
+            np.linalg.norm(chart[cloth_edges[:, 1]] - chart[cloth_edges[:, 0]], axis=1).astype(np.float32)
+            if len(cloth_edges) else np.zeros(0, dtype=np.float32)
+        )
         self.grip_count_wp = wp.zeros(1, dtype=wp.int32, device=device)
         self.grip_nodes_wp = wp.zeros(nv, dtype=wp.int32, device=device)
         self.grip_weights_wp = wp.zeros(nv, dtype=float, device=device)
@@ -1261,23 +1483,75 @@ class PureWarpNeDOSolver:
         self.detection_count = 0
         self.overflow_warnings = 0
 
-        # Neural optimizer + CUDA Graph capture (pinned_hard respects Style3D Freeze dynamically!)
+        # Neural optimizer + CUDA Graph capture (pinned_hard respects Style3D Freeze & GarmentHold dynamically!)
         self.optimizer = WarpLearnedOptimizer(
             cloth_edges, pinned_hard, checkpoint_path=checkpoint_path or DEFAULT_CHECKPOINT, device=device,
         )
         self.optimizer.capture_graph(self.grad_wp, self.upd_wp)
 
+        # Safe initial start-state pushout: if arranged cloth starts inside a closed body mesh, gently push
+        # penetrated non-frozen vertices back outside before BodyDAT locks them on the wrong side of the skin.
+        self._initial_pushout_count = 0
+        if has_body and self._sew_started_open and nv > 0:
+            self._initial_body_pushout()
+        self.construction_summary["initial_body_pushout"] = int(self._initial_pushout_count)
+
+    def _initial_body_pushout(self):
+        """Gently rescue non-frozen vertices arranged inside the avatar prior to step 1."""
+        dev = self.device
+        wp.launch(
+            query_body_planes_kernel,
+            dim=self.nv,
+            inputs=[self.pos_wp, self.body_pos_wp, self.body_pos_wp, self.body_faces_wp,
+                    self.body_mesh.id, 0.060, self.body_pts_wp, self.body_mot_wp, self.body_nrm_wp],
+            device=dev,
+        )
+        pts = self.pos_wp.numpy()
+        bpts = self.body_pts_wp.numpy()
+        bnrm = self.body_nrm_wp.numpy()
+        radii = self.body_radii_wp.numpy()
+        free = self.pinned_hard_np == 0
+        rel = pts - bpts
+        nlen = np.linalg.norm(bnrm, axis=1)
+        signed = np.sum(rel * bnrm, axis=1)
+        near = np.linalg.norm(rel, axis=1) < 0.060
+        pen = free & near & (nlen > 0.5) & (signed < radii + 0.0005) & (signed > -0.055)
+        count = int(np.count_nonzero(pen))
+        if count > 0:
+            push = np.minimum((radii[pen] + 0.0012) - signed[pen], 0.058)
+            pts[pen] = pts[pen] + push[:, None] * bnrm[pen]
+            self.pos_wp.assign(pts)
+            self.cand_wp.assign(pts)
+            wp.launch(_pack_current_kernel, dim=self.ntotal_v, inputs=[self.pos_wp, self.body_pos_wp, self.nv, self.joint_curr_wp], device=dev)
+            wp.copy(self.joint_prev_step_wp, self.joint_curr_wp)
+            wp.copy(self.joint_ref_wp, self.joint_curr_wp)
+            self._has_pairs = False
+        self._initial_pushout_count = count
+
+    def _sync_effective_pinned(self):
+        eff = np.bitwise_or(self.user_pinned_np, self.hold_mask_np).astype(np.int32)
+        if np.array_equal(eff, self.pinned_hard_np):
+            return
+        self.pinned_hard_np = eff
+        self.pinned_wp.assign(eff)
+        self.optimizer.set_pinned_mask(eff)
+        self.optimizer.reset_history()
+
+    @property
+    def is_sewing_phase(self) -> bool:
+        """True while sew_first still has floating pieces awaiting seam closure."""
+        return bool(self._sew_first_active and self.piece_sewing is not None and not self.piece_sewing.all_sewn())
+
     def set_frozen_pieces(self, frozen_piece_names):
         """Dynamically freeze or unfreeze whole pattern pieces live during interactive GPU simulation."""
         frozen_set = set(frozen_piece_names or ())
         p_flags = np.asarray([1 if name in frozen_set else 0 for name in self.piece_names], dtype=np.int32)
+        self.user_frozen_pieces_np = (p_flags != 0).astype(bool)
         mask = p_flags[self.piece_id_np].astype(np.int32)
-        if np.array_equal(mask, self.pinned_hard_np):
-            return
-        self.pinned_hard_np = mask
-        self.pinned_wp.assign(mask)
-        self.optimizer.set_pinned_mask(mask)
-        self.optimizer.reset_history()
+        self.user_pinned_np = mask
+        # Ensure GarmentHold never overlaps user-frozen pieces
+        self.hold_mask_np = np.where(mask != 0, 0, self.hold_mask_np).astype(np.int32)
+        self._sync_effective_pinned()
         self.construction_summary["frozen_pieces"] = int(np.count_nonzero(p_flags))
 
     def set_preset(self, preset: str):
@@ -1305,6 +1579,17 @@ class PureWarpNeDOSolver:
         self.optimizer.reset_history()
         self._has_pairs = False
         self.frame = int(frame)
+        if self.nh > 0 and self.enable_bend_hysteresis:
+            # Re-seat stuck angles to the restored drape shape so no stale memory pulls the cloth
+            zeros = np.zeros(self.nh, dtype=np.float32)
+            self.hinge_hyst_active_wp.assign(zeros)
+            wp.launch(
+                _update_bend_hysteresis_kernel,
+                dim=self.nh,
+                inputs=[self.pos_wp, self.hinges_wp, self.hinge_yield_wp, self.hinge_hyst_active_wp, self.hinge_stuck_wp],
+                device=self.device,
+            )
+            self.hinge_hyst_active_wp.assign(self._hinge_hyst_active_np)
 
     def set_released_pins(self, released_names):
         if self.n_pins == 0:
@@ -1316,10 +1601,16 @@ class PureWarpNeDOSolver:
     def set_brush(self, brush: dict | None):
         if not brush:
             self.grip_active = False
+            self.grip_pull_through = False
+            self.grip_untangle = False
             self.grip_count_wp.zero_()
             return
         nodes = np.asarray(brush["nodes"], dtype=np.int32)
         radius = float(brush["radius_m"])
+        self.grip_pull_through = bool(brush.get("pull_through", False))
+        self.grip_untangle = bool(brush.get("untangle", False))
+        if self.grip_untangle and len(nodes) > 0:
+            self.apply_untangle_brush(nodes, radius)
         dist = np.linalg.norm(self.chart_np[nodes] - np.asarray(brush["paper_m"], dtype=np.float64), axis=1)
         with np.errstate(over="ignore"):
             norm = np.minimum(dist / max(radius, 1e-12), 1.0)
@@ -1341,6 +1632,58 @@ class PureWarpNeDOSolver:
             device=self.device,
         )
         self.grip_active = True
+
+    def apply_untangle_brush(self, nodes: np.ndarray, radius_m: float, *, iterations: int = 6):
+        """Ctrl+Shift length-preserving smooth/untangle brush: relaxes tangled creases outward while preserving edge lengths."""
+        node_arr = np.asarray(nodes, dtype=np.int32)
+        if len(node_arr) < 3 or len(self._cloth_edges_np) == 0:
+            return
+        q_y = self.pos_wp.numpy().astype(np.float64)
+        free = self.pinned_hard_np == 0
+        mask = np.zeros(self.nv, dtype=bool)
+        mask[node_arr] = True
+        mask &= free
+        if not np.any(mask):
+            return
+        em = mask[self._cloth_edges_np[:, 0]] | mask[self._cloth_edges_np[:, 1]]
+        sub_e = self._cloth_edges_np[em]
+        sub_l0 = self._rest_edge_len_np[em].astype(np.float64)
+        if len(sub_e) == 0:
+            return
+        # Gently lift tangled vertices outward along body normal / radial direction, then project edge lengths back to L0
+        center_y = self.body_pos_wp.numpy().mean(axis=0) if self.has_body else q_y.mean(axis=0)
+        radial = q_y[mask] - center_y[None, :]
+        radial[:, 1] *= 0.25
+        rn = np.maximum(np.linalg.norm(radial, axis=1, keepdims=True), 1e-6)
+        q_y[mask] += (radial / rn) * 0.0018
+        deg = np.bincount(sub_e.ravel(), minlength=self.nv).astype(np.float64)
+        for _ in range(max(2, int(iterations))):
+            # Tangential Laplacian smooth on affected free nodes
+            acc = np.zeros_like(q_y)
+            np.add.at(acc, sub_e[:, 0], q_y[sub_e[:, 1]])
+            np.add.at(acc, sub_e[:, 1], q_y[sub_e[:, 0]])
+            m_idx = np.flatnonzero(mask & (deg > 0))
+            q_y[m_idx] = 0.72 * q_y[m_idx] + 0.28 * (acc[m_idx] / deg[m_idx, None])
+            # Length-preserving Jacobi PBD edge constraint (prevents area/length distortion!)
+            d = q_y[sub_e[:, 1]] - q_y[sub_e[:, 0]]
+            dl = np.maximum(np.linalg.norm(d, axis=1), 1e-8)
+            err = (dl - sub_l0) / dl
+            corr = 0.45 * err[:, None] * d
+            w0 = mask[sub_e[:, 0]].astype(np.float64)
+            w1 = mask[sub_e[:, 1]].astype(np.float64)
+            wsum = np.maximum(w0 + w1, 1.0)
+            c_acc = np.zeros_like(q_y)
+            c_cnt = np.zeros(self.nv, dtype=np.float64)
+            np.add.at(c_acc, sub_e[:, 0], (w0 / wsum)[:, None] * corr)
+            np.add.at(c_cnt, sub_e[:, 0], w0)
+            np.add.at(c_acc, sub_e[:, 1], -(w1 / wsum)[:, None] * corr)
+            np.add.at(c_cnt, sub_e[:, 1], w1)
+            upd_m = mask & (c_cnt > 0)
+            q_y[upd_m] += c_acc[upd_m] / c_cnt[upd_m, None]
+        self.pos_wp.assign(q_y.astype(np.float32))
+        self.cand_wp.assign(q_y.astype(np.float32))
+        self.vel_wp.zero_()
+        self._has_pairs = False
 
     def _detect_pairs(self):
         dev = self.device
@@ -1467,6 +1810,9 @@ class PureWarpNeDOSolver:
         ramp_scale: float,
         layer_alpha: float,
         moving_body: bool,
+        seam_cap_m: float = 0.0,
+        hyst_global_scale: float = 1.0,
+        sew_floating: bool = False,
     ):
         dev = self.device
         if self.has_layers and abs(layer_alpha - self._applied_layer_alpha) > 1.0e-6:
@@ -1481,7 +1827,12 @@ class PureWarpNeDOSolver:
         self.current_layer_alpha = layer_alpha
         eff_layer_k = self.layer_k * layer_alpha
 
-        eff_damp = min(self.damping_rate, 1.6) if moving_body else self.damping_rate
+        if moving_body:
+            eff_damp = min(self.damping_rate, 1.6)
+        elif sew_floating:
+            eff_damp = max(self.damping_rate, 2.6)
+        else:
+            eff_damp = self.damping_rate
         vel_scale = dt_sub * float(np.exp(-eff_damp * dt_sub))
         grav_step = gravity * dt_sub * dt_sub
         eps = self.friction_eps * dt_sub
@@ -1515,6 +1866,7 @@ class PureWarpNeDOSolver:
             _predict_step_kernel,
             dim=self.nv,
             inputs=[self.pos_wp, self.vel_wp, self.prev_vel_wp, self.pinned_wp, self.v_narrow_wp,
+                    self.v_grav_mask_wp,
                     self.body_pts_wp, self.body_mot_wp, self.body_radii_wp, 1 if moving_body else 0,
                     vel_scale, dt_sub, grav_step, self.inertial_wp, self.init_target_wp],
             device=dev,
@@ -1527,7 +1879,7 @@ class PureWarpNeDOSolver:
             wp.launch(_pack_current_kernel, dim=self.ntotal_v, inputs=[self.pos_wp, self.body_prev_wp, self.nv, self.joint_curr_wp], device=dev)
             if not self._has_pairs:
                 self._detect_pairs()
-            if self.enable_dat:
+            if self.enable_dat and not (self.grip_active and self.grip_pull_through):
                 wp.launch(_pack_current_kernel, dim=self.ntotal_v, inputs=[self.init_target_wp, self.body_prev_wp, self.nv, self.joint_prop_wp], device=dev)
                 self._project_dat(track_body=False, cloth_only=True, radius_override=0.025)
                 wp.launch(
@@ -1557,7 +1909,7 @@ class PureWarpNeDOSolver:
             wp.copy(self.joint_prev_step_wp, self.joint_curr_wp)
             if not self._has_pairs:
                 self._detect_pairs()
-            if self.enable_dat:
+            if self.enable_dat and not (self.grip_active and self.grip_pull_through):
                 wp.launch(_pack_current_kernel, dim=self.ntotal_v, inputs=[self.init_target_wp, self.body_pos_wp, self.nv, self.joint_prop_wp], device=dev)
                 needs_ref, _ = self._project_dat(track_body=False)
                 wp.copy(self.cand_wp, self.joint_out_wp, count=self.nv)
@@ -1571,9 +1923,17 @@ class PureWarpNeDOSolver:
         self._query_body(refit_mesh=False, moving_body=moving_body)
         body_dirty = False
         eff_body_k = self.body_k
-        eff_cloth_k = self.cloth_k
+        # Ctrl+Alt pull-through-layers mode: temporarily lowers cloth-cloth blocking so trapped layers pull out cleanly
+        eff_cloth_k = (self.cloth_k * 0.05) if (self.grip_active and self.grip_pull_through) else self.cloth_k
 
-        iters_now = self.iterations if moving_body else min(self.iterations, 6)
+        if moving_body:
+            iters_now = self.iterations
+        elif sew_floating:
+            iters_now = max(self.iterations, 8)
+        elif self.preset_name == "fine" and self.nv >= 12000:
+            iters_now = max(self.iterations, 8)
+        else:
+            iters_now = min(self.iterations, 6)
         rebuilt_this_substep = 0
         for it in range(iters_now):
             if it > 0 and (body_dirty or (moving_body and self.body_every_iter)):
@@ -1584,7 +1944,8 @@ class PureWarpNeDOSolver:
             wp.launch(
                 _vertex_gradient_kernel,
                 dim=self.nv,
-                inputs=[self.cand_wp, self.inertial_wp, self.pos_wp, self.mass_wp, self.pinned_wp, dt_sub, gravity,
+                inputs=[self.cand_wp, self.inertial_wp, self.pos_wp, self.mass_wp, self.pinned_wp,
+                        self.v_grav_mask_wp, dt_sub, gravity,
                         self.body_pts_wp, self.body_mot_wp, self.body_nrm_wp,
                         self.body_radii_wp, self.v_body_k_wp, self.friction, eps,
                         self.ground_y, self.use_ground, 1 if moving_body else 0, self.grad_wp],
@@ -1594,7 +1955,10 @@ class PureWarpNeDOSolver:
                 _elasticity_gradient_kernel,
                 dim=max(self.nf, self.nh),
                 inputs=[self.cand_wp, self.faces_wp, self.dm_inv_wp, self.area_wp,
-                        self.face_mem_wp, self.hinges_wp, self.bend_w_wp, self.rest_ang_wp, self.grad_wp],
+                        self.face_mem_wp, self.face_comp_ratio_wp,
+                        self.hinges_wp, self.bend_w_wp, self.rest_ang_wp,
+                        self.hinge_stuck_wp, self.hinge_yield_wp, self.hinge_hyst_w_wp,
+                        self.hinge_hyst_active_wp, hyst_global_scale, self.grad_wp],
                 device=dev,
             )
             if self.has_pressure:
@@ -1610,7 +1974,8 @@ class PureWarpNeDOSolver:
                     dim=max(self.n_st, self.n_pins),
                     inputs=[self.cand_wp, self.st_a_idx_wp, self.st_a_w_wp, self.st_b_idx_wp, self.st_b_w_wp,
                             self.st_offsets_wp, self.st_stage_wp, self.st_k_wp, assembly_progress, offset_scale,
-                            stitch_ramp_scale, self.pin_idx_wp, self.pin_w_wp, self.pin_target_wp, self.pin_k_wp, self.grad_wp],
+                            stitch_ramp_scale, seam_cap_m,
+                            self.pin_idx_wp, self.pin_w_wp, self.pin_target_wp, self.pin_k_wp, self.grad_wp],
                     device=dev,
                 )
             if self.n_links > 0:
@@ -1672,7 +2037,7 @@ class PureWarpNeDOSolver:
                 inputs=[self.cand_wp, self.upd_wp, self.pinned_wp, self.body_pos_wp, self.nv, self.joint_prop_wp],
                 device=dev,
             )
-            if self.enable_dat:
+            if self.enable_dat and not (self.grip_active and self.grip_pull_through):
                 needs_ref, _ = self._project_dat(track_body=False)
                 wp.launch(
                     _unpack_and_history_kernel,
@@ -1699,63 +2064,187 @@ class PureWarpNeDOSolver:
                 wp.copy(self.cand_wp, self.cand_next_wp)
                 wp.copy(self.joint_curr_wp, self.joint_prop_wp)
 
-        # P0-3: Post-iteration seam max-stretch clamp (DAT-protected during multi-layer motion, 4 passes in static fine)
-        if self.n_st > 0 and assembly_progress >= 1.0 and self.preset_name in ("fine", "motion"):
-            max_gap_m = 0.0028 if moving_body else 0.0022
-            n_passes = 2 if moving_body else 4
-            wp.copy(self.cand_next_wp, self.cand_wp)
-            for _ in range(n_passes):
-                self.seam_clamp_corr_wp.zero_()
-                self.seam_clamp_cnt_wp.zero_()
-                wp.launch(
-                    _clamp_seam_accum_kernel,
-                    dim=self.n_st,
-                    inputs=[self.cand_next_wp, self.mass_wp, self.pinned_wp,
-                            self.st_a_idx_wp, self.st_a_w_wp, self.st_b_idx_wp, self.st_b_w_wp,
-                            max_gap_m, self.seam_clamp_corr_wp, self.seam_clamp_cnt_wp],
-                    device=dev,
-                )
-                wp.launch(
-                    _clamp_seam_apply_kernel,
-                    dim=self.nv,
-                    inputs=[self.cand_next_wp, self.pinned_wp, self.seam_clamp_corr_wp, self.seam_clamp_cnt_wp],
-                    device=dev,
-                )
-            if moving_body and self.enable_dat:
-                wp.launch(_pack_current_kernel, dim=self.ntotal_v, inputs=[self.cand_next_wp, self.body_pos_wp, self.nv, self.joint_prop_wp], device=dev)
-                self._project_dat(track_body=False)
-                wp.copy(self.cand_wp, self.joint_out_wp, count=self.nv)
-                wp.copy(self.joint_curr_wp, self.joint_out_wp)
-            else:
+        # P0-3: Post-iteration seam max-stretch clamp + skin-only body pushout.
+        # In static fine with an avatar, alternate (2x seam clamp -> body pushout) twice so concave creases
+        # (armpit V-notch) project cleanly onto {gap <= 2.2 mm} ∩ {outside skin} while always ending on pushout.
+        do_clamp = self.n_st > 0 and assembly_progress >= 1.0 and self.preset_name in ("fine", "motion")
+        do_push = self.has_body and (moving_body or sew_floating or (assembly_progress >= 1.0 and self.preset_name == "fine"))
+        pad_m = 0.0004 if sew_floating else 0.0002
+        step_m = 0.006 if sew_floating else (0.005 if moving_body else 0.003)
+        pen_m = 0.020 if sew_floating else (0.014 if moving_body else 0.010)
+        if do_clamp and do_push and not moving_body:
+            max_gap_m = 0.0022
+            for n_c in (2, 1, 1):
+                wp.copy(self.cand_next_wp, self.cand_wp)
+                for _ in range(n_c):
+                    self.seam_clamp_corr_wp.zero_()
+                    self.seam_clamp_cnt_wp.zero_()
+                    wp.launch(
+                        _clamp_seam_accum_kernel,
+                        dim=self.n_st,
+                        inputs=[self.cand_next_wp, self.mass_wp, self.pinned_wp,
+                                self.st_a_idx_wp, self.st_a_w_wp, self.st_b_idx_wp, self.st_b_w_wp,
+                                max_gap_m, self.seam_clamp_corr_wp, self.seam_clamp_cnt_wp],
+                        device=dev,
+                    )
+                    wp.launch(
+                        _clamp_seam_apply_kernel,
+                        dim=self.nv,
+                        inputs=[self.cand_next_wp, self.pinned_wp, self.seam_clamp_corr_wp, self.seam_clamp_cnt_wp],
+                        device=dev,
+                    )
                 wp.copy(self.cand_wp, self.cand_next_wp)
+                self._query_body(refit_mesh=False, moving_body=False)
+                wp.launch(
+                    _safe_body_pushout_kernel,
+                    dim=self.nv,
+                    inputs=[self.cand_wp, self.pinned_wp, self.body_pts_wp, self.body_nrm_wp,
+                            self.body_radii_wp, pad_m, step_m, pen_m],
+                    device=dev,
+                )
+        else:
+            if do_clamp:
+                max_gap_m = 0.0028 if moving_body else 0.0022
+                n_passes = 2 if moving_body else 4
+                wp.copy(self.cand_next_wp, self.cand_wp)
+                for _ in range(n_passes):
+                    self.seam_clamp_corr_wp.zero_()
+                    self.seam_clamp_cnt_wp.zero_()
+                    wp.launch(
+                        _clamp_seam_accum_kernel,
+                        dim=self.n_st,
+                        inputs=[self.cand_next_wp, self.mass_wp, self.pinned_wp,
+                                self.st_a_idx_wp, self.st_a_w_wp, self.st_b_idx_wp, self.st_b_w_wp,
+                                max_gap_m, self.seam_clamp_corr_wp, self.seam_clamp_cnt_wp],
+                        device=dev,
+                    )
+                    wp.launch(
+                        _clamp_seam_apply_kernel,
+                        dim=self.nv,
+                        inputs=[self.cand_next_wp, self.pinned_wp, self.seam_clamp_corr_wp, self.seam_clamp_cnt_wp],
+                        device=dev,
+                    )
+                if moving_body and self.enable_dat:
+                    wp.launch(_pack_current_kernel, dim=self.ntotal_v, inputs=[self.cand_next_wp, self.body_pos_wp, self.nv, self.joint_prop_wp], device=dev)
+                    self._project_dat(track_body=False)
+                    wp.copy(self.cand_wp, self.joint_out_wp, count=self.nv)
+                    wp.copy(self.joint_curr_wp, self.joint_out_wp)
+                else:
+                    wp.copy(self.cand_wp, self.cand_next_wp)
+            if do_push:
+                self._query_body(refit_mesh=False, moving_body=moving_body)
+                wp.launch(
+                    _safe_body_pushout_kernel,
+                    dim=self.nv,
+                    inputs=[self.cand_wp, self.pinned_wp, self.body_pts_wp, self.body_nrm_wp,
+                            self.body_radii_wp, pad_m, step_m, pen_m],
+                    device=dev,
+                )
 
-        # P0-3: Strictly-skin-only conservative body pushout (extra_pad=0.2mm never shoves inner layers past outer layers!)
-        if self.has_body and (moving_body or (assembly_progress >= 1.0 and self.preset_name == "fine")):
-            self._query_body(refit_mesh=False, moving_body=moving_body)
-            wp.launch(
-                _safe_body_pushout_kernel,
-                dim=self.nv,
-                inputs=[self.cand_wp, self.pinned_wp, self.body_pts_wp, self.body_nrm_wp,
-                        self.body_radii_wp, 0.0002 if moving_body else 0.0002,
-                        0.005 if moving_body else 0.003, 0.014 if moving_body else 0.010],
-                device=dev,
-            )
-
+        max_spd = 3.2 if moving_body else (2.0 if sew_floating else 3.0)
         wp.launch(
             _finish_substep_kernel,
             dim=self.nv,
             inputs=[self.cand_wp, self.pos_wp, self.vel_wp, self.prev_vel_wp, self.pinned_wp,
                     self.v_narrow_wp, self.body_pts_wp, self.body_mot_wp, self.body_nrm_wp,
-                    self.body_radii_wp, 1 if moving_body else 0, 1.0 / dt_sub, 3.2 if moving_body else 3.0],
+                    self.body_radii_wp, 1 if moving_body else 0, 1.0 / dt_sub, max_spd],
             device=dev,
         )
 
+        # Post-substep KES bending hysteresis dry-friction slip update
+        if self.nh > 0 and self.enable_bend_hysteresis:
+            wp.launch(
+                _update_bend_hysteresis_kernel,
+                dim=self.nh,
+                inputs=[self.pos_wp, self.hinges_wp, self.hinge_yield_wp, self.hinge_hyst_active_wp, self.hinge_stuck_wp],
+                device=dev,
+            )
+
+    def _update_sew_first_masks(self, moving_body: bool) -> tuple[bool, float]:
+        """Synchronize per-vertex gravity mask & per-hinge hysteresis mask from sew_first state.
+
+        Returns (sew_floating, avg_gravity_progress).
+        """
+        if not self._sew_first_active or self.piece_sewing is None or moving_body:
+            if not np.all(self._v_grav_mask_np == 1.0):
+                self._v_grav_mask_np.fill(1.0)
+                self.v_grav_mask_wp.assign(self._v_grav_mask_np)
+            if self.nh > 0 and self.enable_bend_hysteresis and not np.all(self._hinge_hyst_active_np == 1.0):
+                self._hinge_hyst_active_np.fill(1.0)
+                self.hinge_hyst_active_wp.assign(self._hinge_hyst_active_np)
+            if moving_body and np.any(self.hold_mask_np != 0):
+                self.hold_mask_np.fill(0)
+                self._sync_effective_pinned()
+            return False, 1.0
+
+        floating = self.piece_sewing.floating()
+        sew_floating = bool(np.any(floating))
+        piece_grav = np.zeros(self.n_pieces, dtype=np.float32)
+        piece_hyst = np.zeros(self.n_pieces, dtype=np.float32)
+        grace = self._sew_grace_frames
+        ramp = max(1, self._sew_grav_ramp_frames)
+        for pi in range(self.n_pieces):
+            sf = int(self._piece_sewn_frame_np[pi])
+            if sf < 0:
+                piece_grav[pi] = 0.0
+                piece_hyst[pi] = 0.0
+            else:
+                age = self.frame - sf
+                if age <= grace:
+                    piece_grav[pi] = 0.0
+                    piece_hyst[pi] = 0.25
+                elif age < grace + ramp:
+                    u = float(age - grace) / float(ramp)
+                    s = u * u * (3.0 - 2.0 * u)
+                    piece_grav[pi] = float(s)
+                    piece_hyst[pi] = float(0.25 + 0.75 * s)
+                else:
+                    piece_grav[pi] = 1.0
+                    piece_hyst[pi] = 1.0
+
+        new_v_grav = piece_grav[self.piece_id_np].astype(np.float32)
+        if not np.allclose(new_v_grav, self._v_grav_mask_np, atol=1e-5):
+            self._v_grav_mask_np = new_v_grav
+            self.v_grav_mask_wp.assign(new_v_grav)
+
+        if self.nh > 0 and self.enable_bend_hysteresis:
+            new_h_act = piece_hyst[self.hinge_pieces_np].astype(np.float32)
+            if not np.allclose(new_h_act, self._hinge_hyst_active_np, atol=1e-5):
+                self._hinge_hyst_active_np = new_h_act
+                self.hinge_hyst_active_wp.assign(new_h_act)
+
+        return sew_floating, float(piece_grav.mean()) if self.n_pieces > 0 else 1.0
+
     def step_frame(self, body_next_z: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
-        """Advance one Blender frame (with adaptive high-speed limb substeps & P0-1 layer decay) and return (q_z, v_z)."""
+        """Advance one Blender frame (with sew_first, GarmentHold, KES hysteresis, & adaptive motion) -> (q_z, v_z)."""
         t0 = perf_counter()
         self.frame += 1
         t_sec = self.frame / self.fps
-        if self.assembly_seconds > 0.0 and t_sec <= self.assembly_seconds:
+        moving_body = body_next_z is not None and self.has_body
+        if moving_body:
+            self._saw_moving_frame = True
+        elif self.preset_name == "fine":
+            self._saw_fine_frame = True
+
+        sew_floating, avg_grav = self._update_sew_first_masks(moving_body)
+        hyst_global_scale = 0.45 if moving_body else 1.0
+
+        if self._sew_first_active and not moving_body:
+            if sew_floating:
+                grav = 9.81
+                offset_scale = 0.0
+                ramp_scale = min(1.0, 0.55 + 0.45 * min(self.frame / 4.0, 1.0))
+                assembly_progress = min(1.0, 0.35 + 0.65 * min(self.frame / 12.0, 1.0))
+                seam_cap_m = 0.032
+            else:
+                grav = 9.81
+                offset_scale = 0.0
+                ramp_scale = 1.0
+                assembly_progress = 1.0
+                # Gentle 35 mm safety cap has zero effect on closed seams (0-3 mm) while preventing any
+                # obstacle-blocked seam from blowing up global g_rms normalization.
+                seam_cap_m = 0.035
+        elif self.assembly_seconds > 0.0 and t_sec <= self.assembly_seconds:
             frac = t_sec / self.assembly_seconds
             smooth = frac * frac * (3.0 - 2.0 * frac)
             grav_frac = max(0.0, (frac - 0.35) / 0.65)
@@ -1763,20 +2252,17 @@ class PureWarpNeDOSolver:
             offset_scale = 1.0 - smooth
             ramp_scale = 0.45 + 0.55 * smooth
             assembly_progress = frac
+            seam_cap_m = 0.0
         else:
             grav = 9.81
             offset_scale = 0.0
             ramp_scale = 1.0
             assembly_progress = 1.0
-
-        moving_body = body_next_z is not None and self.has_body
-        if moving_body:
-            self._saw_moving_frame = True
-        elif self.preset_name == "fine":
-            self._saw_fine_frame = True
+            seam_cap_m = 0.0
 
         if self.automatic_pin_release and self.n_pins > 0 and not self._pins_auto_released:
-            if self.frame >= int(np.ceil(self.fps)) or moving_body:
+            pins_ready = (not sew_floating) and (self.frame >= int(np.ceil(self.fps)) or moving_body)
+            if pins_ready:
                 # Only release TEMP pins (mode == 0); keep PERMANENT (1) and AVATAR (2) pins locked!
                 temp_names = [name for name, m in zip(self.pin_names, self.pin_mode_np) if int(m) == 0]
                 if temp_names:
@@ -1820,7 +2306,7 @@ class PureWarpNeDOSolver:
                 self._layer_decay_counter = self.layer_decay_substeps
             elif self.preset_name == "interactive":
                 layer_alpha = 1.0
-            elif self.assembly_seconds > 0.0 and t_sec <= self.assembly_seconds:
+            elif sew_floating or (self.assembly_seconds > 0.0 and assembly_progress < 1.0):
                 layer_alpha = 1.0
             else:
                 decay_total = 6 if self.preset_name == "motion" else self.layer_decay_substeps
@@ -1838,6 +2324,9 @@ class PureWarpNeDOSolver:
                 ramp_scale=ramp_scale,
                 layer_alpha=layer_alpha,
                 moving_body=moving_body,
+                seam_cap_m=seam_cap_m,
+                hyst_global_scale=hyst_global_scale,
+                sew_floating=sew_floating,
             )
 
         self.construction_summary["final_layer_alpha"] = round(float(self.current_layer_alpha), 4)
@@ -1850,8 +2339,33 @@ class PureWarpNeDOSolver:
 
         wp.synchronize_device(self.device)
         t_sim = perf_counter()
-        q_z = y_up_to_z_up(self.pos_wp.numpy())
-        v_z = y_up_to_z_up(self.vel_wp.numpy())
+        q_y = self.pos_wp.numpy()
+        v_y = self.vel_wp.numpy()
+
+        # Advance sew_first & GarmentHold state after frame completion
+        if self._sew_first_active and self.piece_sewing is not None and not moving_body:
+            if not self.piece_sewing.all_sewn():
+                newly_sewn = self.piece_sewing.step(self.frame, q_y)
+                if len(newly_sewn) > 0:
+                    self._piece_sewn_frame_np[newly_sewn] = self.frame
+                if self.garment_hold is not None:
+                    hold_res = self.garment_hold.update(
+                        self.frame,
+                        self.piece_sewing.floating(),
+                        self.user_frozen_pieces_np,
+                        self.piece_id_np,
+                        self.piece_sewing.last_widest_mm,
+                    )
+                    if hold_res is not None:
+                        _, on_mask, _ = hold_res
+                        self.hold_mask_np = on_mask.astype(np.int32)
+                        self._sync_effective_pinned()
+            self.construction_summary["sew_first"] = self.piece_sewing.summary()
+            if self.garment_hold is not None:
+                self.construction_summary["garment_hold"] = self.garment_hold.summary()
+
+        q_z = y_up_to_z_up(q_y)
+        v_z = y_up_to_z_up(v_y)
         self.last_compute_s = t_sim - t0
         self.last_readback_s = perf_counter() - t_sim
         return q_z, v_z

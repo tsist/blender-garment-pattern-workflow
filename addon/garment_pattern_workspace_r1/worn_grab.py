@@ -221,6 +221,7 @@ def start(scene, *, window=None):
             python,
             preset=preset,
             fps=24.0,
+            extra_pythonpath=gpu_playback.extra_pythonpath(),
         )
     except BaseException:
         temp.cleanup()

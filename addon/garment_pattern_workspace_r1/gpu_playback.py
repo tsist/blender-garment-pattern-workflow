@@ -1,11 +1,13 @@
 """Transactional single-child Newton preview. All Blender access stays on its main thread."""
 import atexit
 from dataclasses import dataclass
+import importlib.util
 import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
 import subprocess
+import sys
 import tempfile
 from threading import Thread
 from time import monotonic, sleep
@@ -51,21 +53,24 @@ _probe_cache: dict[str, tuple[bool, str]] = {}
 
 def probe_runtime(force: bool = False) -> tuple[bool, str]:
     """Check whether the configured or auto-discovered GPU Python runtime is ready."""
-    py = interpreter()
+    py, extra_pp = runtime_spec()
     if py is None:
-        return False, "未找到已安装 Warp 1.20 的 Python，请在下方指定路径。"
-    key = str(py)
+        return False, "未找到可用的 Warp GPU Python 运行环境（推荐安装含 Warp 的完整扩展包，或在下方指定路径）。"
+    key = f"{py}|{extra_pp or ''}"
     if not force and key in _probe_cache:
         return _probe_cache[key]
     if not force:
-        return True, f"已自动识别运行环境：{py.name}（点击「检测环境」可核验显卡型号）"
+        tag = "内置扩展 Warp" if extra_pp else py.name
+        return True, f"已自动识别运行环境：{tag}（点击「检测环境」可核验显卡型号）"
     try:
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONNOUSERSITE="1")
         for drop in ("PYTHONHOME", "PYTHONPATH"):
             env.pop(drop, None)
+        if extra_pp:
+            env["PYTHONPATH"] = extra_pp
         proc = subprocess.run(
             [
-                key,
+                str(py),
                 "-c",
                 (
                     "import warp as wp; wp.init(); "
@@ -77,7 +82,7 @@ def probe_runtime(force: bool = False) -> tuple[bool, str]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=15,
+            timeout=20,
             env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -100,7 +105,7 @@ def probe_runtime(force: bool = False) -> tuple[bool, str]:
 
 def require(scene, doc):
     if interpreter() is None:
-        raise ValueError('尚未配置 GPU 试衣运行环境。请在「偏好设置 → 插件 → 服装打板工作台」中指定安装了 Warp 1.20 的 Python。')
+        raise ValueError('尚未配置 GPU 试衣运行环境。请安装内置 Warp 的完整扩展包，或在「偏好设置 → 扩展 → 服装打板工作台」中指定安装了 NVIDIA Warp 的 Python。')
     from . import gpu_scene
     gpu_scene._materials(doc,sorted(doc['pieces']))
 
@@ -140,7 +145,12 @@ class GPWPreferences(bpy.types.AddonPreferences):
     newton_python: bpy.props.StringProperty(
         name='Python 路径',
         subtype='FILE_PATH',
-        description='已安装 Warp 1.20 的 Python 可执行文件（留空时自动检测本机默认运行环境）',
+        description='已安装 NVIDIA Warp（1.17+）的 Python 可执行文件（留空时自动优先使用扩展内置 Warp 环境）',
+    )
+    cursor_notes: bpy.props.BoolProperty(
+        name='光标旁显示操作提示',
+        default=True,
+        description='当操作被拒或出现告警时，在 3D 视口光标附近短暂弹出中文提示气泡',
     )
 
     def draw(self, context):
@@ -180,6 +190,10 @@ class GPWPreferences(bpy.types.AddonPreferences):
         if py is not None and not (self.newton_python or '').strip():
             btn_row.operator('gpw.fill_default_gpu_python', text='锁定当前默认路径', icon='LOCKED')
 
+        ui_box = layout.box()
+        ui_chrome.draw_card_header(ui_box, '交互提示偏好', icon='INFO')
+        ui_box.prop(self, 'cursor_notes', text='操作被拒时在光标旁显示即时提示')
+
         # Section 2: Quick-Start Guide & Shortcuts
         guide_box = layout.box()
         ui_chrome.draw_card_header(guide_box, '工作区入口与常用快捷键', icon='QUESTION')
@@ -203,19 +217,68 @@ class GPWPreferences(bpy.types.AddonPreferences):
         )
 
 
-def interpreter():
+def _blender_python_executable() -> Path | None:
+    """Resolve Blender's bundled Python executable cleanly across Windows/POSIX."""
+    exe = Path(sys.executable)
+    if exe.is_file() and "python" in exe.stem.lower():
+        return exe.resolve()
+    base = Path(sys.base_prefix)
+    for rel in ("bin/python.exe", "bin/python3", "bin/python", "Scripts/python.exe"):
+        cand = base / rel
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
+def _discover_embedded_warp_site() -> str | None:
+    """Find site-packages containing `warp` inside Blender's extension wheels without importing it."""
+    try:
+        spec = importlib.util.find_spec("warp")
+    except (ValueError, ModuleNotFoundError):
+        spec = None
+    if spec is not None and spec.origin:
+        site_dir = Path(spec.origin).resolve().parent.parent
+        if site_dir.is_dir():
+            return str(site_dir)
+    # Fallback: scan Blender's extension `.local/lib/python*/site-packages` directories.
+    pkg_dir = Path(__file__).resolve().parent
+    for parent in (pkg_dir.parent.parent, pkg_dir.parent.parent.parent):
+        local_lib = parent / ".local" / "lib"
+        if local_lib.is_dir():
+            for sp in sorted(local_lib.glob("python*/site-packages")):
+                if (sp / "warp" / "__init__.py").is_file():
+                    return str(sp.resolve())
+    return None
+
+
+def runtime_spec() -> tuple[Path | None, str | None]:
+    """Return `(python_executable, extra_pythonpath)` preferring explicit override -> bundled extension Warp -> local venv."""
     addon = bpy.context.preferences.addons.get(__package__)
-    option = getattr(getattr(addon,'preferences',None),'newton_python','')
+    option = getattr(getattr(addon, 'preferences', None), 'newton_python', '')
     raw = option or os.getenv('G05R_NEDO_PYTHON') or os.getenv('G05R_NEWTON_PYTHON')
     if raw:
         path = Path(bpy.path.abspath(raw)).expanduser()
         if path.is_file():
-            return path.resolve()
+            return path.resolve(), None
+    # Zero-venv native Blender Extension mode: Blender's own Python + bundled Warp wheel.
+    warp_site = _discover_embedded_warp_site()
+    if warp_site is not None:
+        bpy_py = _blender_python_executable()
+        if bpy_py is not None:
+            return bpy_py, warp_site
     for candidate in _DEFAULT_WARP_PYTHONS:
         p = Path(candidate)
         if p.is_file():
-            return p.resolve()
-    return None
+            return p.resolve(), None
+    return None, None
+
+
+def interpreter():
+    return runtime_spec()[0]
+
+
+def extra_pythonpath() -> str | None:
+    return runtime_spec()[1]
 
 
 def configure(scene, run, *, restore_gpu=False, legacy=False):
@@ -224,7 +287,7 @@ def configure(scene, run, *, restore_gpu=False, legacy=False):
         run.engine_notice = 'CPU · 原试衣记录'
         return
     if interpreter() is None:
-        reason = '请在插件偏好中选择安装了 Warp 1.20 的 Python，或设置 G05R_NEDO_PYTHON。'
+        reason = '请安装含内置 Warp 的完整扩展包，或在偏好设置中选择安装了 NVIDIA Warp 的 Python（或设置 G05R_NEDO_PYTHON）。'
     else:
         from .gpu_scene import export_scene, UnsupportedScene
         temp = tempfile.TemporaryDirectory(prefix='gpw-input-')
@@ -280,12 +343,14 @@ class Client:
             count = sum(s.stop-s.start for s in self.slices.values())
             self.view = np.memmap(self.root/'frame.f32',mode='w+',dtype=np.float32,shape=(2,count,3))
             program = Path(__file__).with_name('backends')/'nedo_session_entry.py'
-            python = interpreter()
+            python, extra_pp = runtime_spec()
             if python is None:
                 raise ValueError('NeDO / Warp GPU Python 路径不可用。')
             env = dict(os.environ,PYTHONIOENCODING='utf-8',PYTHONNOUSERSITE='1')
             for key in ('PYTHONHOME','PYTHONPATH'):
                 env.pop(key,None)
+            if extra_pp:
+                env['PYTHONPATH'] = extra_pp
             self.proc = subprocess.Popen([str(python),'-B','-u',str(program),str(self.root),
                 run.gpu_input['geometry'],run.gpu_input['material']],
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf8',
@@ -385,7 +450,9 @@ def submit(scene):
         cmd['brush'] = dict(nodes=(brush.nodes+shift).tolist(), support=(brush.support+shift).tolist(),
                             bary=list(brush.bary), paper_m=(brush.paper*.001).tolist(),
                             radius_m=max(brush.radius*.001, np.finfo(float).tiny),
-                            displacement=(step*direction).tolist())
+                            displacement=(step*direction).tolist(),
+                            pull_through=bool(getattr(brush, 'pull_through', False)),
+                            untangle=bool(getattr(brush, 'untangle', False)))
     try:
         client.proc.stdin.write(json.dumps(cmd)+'\n')
         client.proc.stdin.flush()

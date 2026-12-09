@@ -138,6 +138,73 @@ class GPW_OT_export_paper_dxf(bpy.types.Operator, ExportHelper):
         return {'FINISHED'}
 
 
+def _prepare_materials_for_obj(export_objs):
+    """Sync BSDF Base Color/Roughness defaults and temporarily detach procedural-only links (B-01).
+
+    Blender's Wavefront OBJ exporter writes `Kd 0.8 0.8 0.8` whenever Principled BSDF Base Color
+    is linked to a procedural Mix/Wave/Noise node tree instead of an Image Texture. Detaching
+    non-image links during export while keeping the exact true dye RGBA in Base Color.default_value
+    makes Blender emit the exact calibrated Kd/Pr in the companion .mtl, then restores all links.
+    """
+    from . import fabric_materials
+
+    detached: list[tuple] = []
+    synced_mats: list[str] = []
+    seen = set()
+    for ob in export_objs:
+        mesh = getattr(ob, "data", None)
+        if mesh is None:
+            continue
+        for mat in getattr(mesh, "materials", ()):
+            if mat is None or mat.as_pointer() in seen:
+                continue
+            seen.add(mat.as_pointer())
+            if not mat.use_nodes or mat.node_tree is None:
+                continue
+            nt = mat.node_tree
+            bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if bsdf is None:
+                continue
+
+            # Resolve true linear base color from GPW metadata or diffuse_color.
+            true_rgba = None
+            ca_hex = mat.get("gpw_color_a")
+            cb_hex = mat.get("gpw_color_b")
+            if ca_hex and cb_hex:
+                try:
+                    ca = fabric_materials.hex_rgba(str(ca_hex))
+                    cb = fabric_materials.hex_rgba(str(cb_hex))
+                    true_rgba = (0.5 * (ca[0] + cb[0]), 0.5 * (ca[1] + cb[1]), 0.5 * (ca[2] + cb[2]), 1.0)
+                except Exception:
+                    true_rgba = None
+            if true_rgba is None:
+                dc = tuple(float(v) for v in mat.diffuse_color)
+                if len(dc) >= 3 and (abs(dc[0] - 0.8) > 1e-3 or abs(dc[1] - 0.8) > 1e-3 or abs(dc[2] - 0.8) > 1e-3):
+                    true_rgba = (dc[0], dc[1], dc[2], dc[3] if len(dc) > 3 else 1.0)
+
+            base_sock = bsdf.inputs.get("Base Color")
+            if base_sock is not None:
+                if true_rgba is not None:
+                    base_sock.default_value = true_rgba
+                    synced_mats.append(mat.name)
+                if base_sock.is_linked:
+                    has_img = any(lk.from_node.type == "TEX_IMAGE" for lk in base_sock.links)
+                    if not has_img:
+                        for lk in list(base_sock.links):
+                            detached.append((nt, lk.from_socket, lk.to_socket))
+                            nt.links.remove(lk)
+
+            rough_sock = bsdf.inputs.get("Roughness")
+            if rough_sock is not None and rough_sock.is_linked:
+                has_img = any(lk.from_node.type == "TEX_IMAGE" for lk in rough_sock.links)
+                if not has_img:
+                    rough_sock.default_value = float(getattr(mat, "roughness", 0.84))
+                    for lk in list(rough_sock.links):
+                        detached.append((nt, lk.from_socket, lk.to_socket))
+                        nt.links.remove(lk)
+    return detached, synced_mats
+
+
 def export_review_mesh(
     scene,
     filepath,
@@ -182,7 +249,11 @@ def export_review_mesh(
         if packed is not None:
             cloth.data.uv_layers.active = packed
 
+    detached_links = []
+    synced_mats = []
     try:
+        if fmt_u == "OBJ":
+            detached_links, synced_mats = _prepare_materials_for_obj(export_objs)
         with bpy.context.temp_override(scene=review, view_layer=review.view_layers[0]):
             review.frame_set(review.frame_end)
             for o in review.objects:
@@ -208,6 +279,11 @@ def export_review_mesh(
                     path_mode="AUTO",
                 )
     finally:
+        for nt, from_sock, to_sock in detached_links:
+            try:
+                nt.links.new(from_sock, to_sock)
+            except Exception:
+                pass
         for mod, st in prev_thick_states:
             mod.show_viewport = st
         if prev_active_uv is not None:
@@ -220,6 +296,7 @@ def export_review_mesh(
         "objects_exported": [o.name for o in export_objs],
         "include_thickness": bool(include_thickness),
         "pack_uv_01": bool(pack_uv_01),
+        "mtl_synced_materials": synced_mats,
     }
 
 

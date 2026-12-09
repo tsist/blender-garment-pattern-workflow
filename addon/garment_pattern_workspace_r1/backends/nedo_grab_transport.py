@@ -44,6 +44,7 @@ class NedoGrabTransport:
         *,
         preset: str = "interactive",
         fps: float = 24.0,
+        extra_pythonpath: str | None = None,
     ):
         self.geometry_path = Path(geometry_path).resolve(strict=True)
         self.material_path = Path(material_path).resolve(strict=True)
@@ -91,6 +92,8 @@ class NedoGrabTransport:
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONNOUSERSITE="1")
         for key in ("PYTHONHOME", "PYTHONPATH"):
             env.pop(key, None)
+        if extra_pythonpath:
+            env["PYTHONPATH"] = str(extra_pythonpath)
         self.proc = subprocess.Popen(
             [
                 str(self.python_path),

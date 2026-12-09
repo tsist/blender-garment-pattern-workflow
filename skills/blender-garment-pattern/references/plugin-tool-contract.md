@@ -1,6 +1,6 @@
-# 服装制版工作台插件（`garment_pattern_workspace_r1` v0.30.0）操作与接口契约
+# 服装制版工作台插件（`garment_pattern_workspace_r1` v0.40.0）操作与接口契约
 
-本文记录自研 Blender 5.3 服装打板与 Pure-Warp NeDO GPU 试衣插件的运行环境、界面导航、全部专业制衣与商业成衣 API（含 28 款物理+织纹面料库、体检门禁、自动分步装衣、非破坏性厚度、双向 AAMA DXF、可滑动 3D 拉链、3D 立体明线与 A 姿转 I 姿审样）以及独立进程冷重开验收范式。
+本文记录自研 Blender 5.3 服装打板与 Pure-Warp NeDO GPU 试衣原生扩展的运行环境、界面导航、全部专业制衣与商业成衣 API（含零配置扩展运行时、ISO 8559-1 软尺量体与松量闭环、五项二维剪裁工具、28 款物理+织纹面料库、体检门禁、零重力先缝合与分步装衣、三级成衣诊断、非破坏性厚度、双向 AAMA DXF、复古缎面可滑动 3D 拉链、自动压暗 3D 明线、全局撤销卫士与冷重开验收）以及独立进程验收范式。
 
 ---
 
@@ -8,9 +8,9 @@
 
 - **目标宿主环境**：Windows Blender 5.3.0（x64）。
 - **插件模块与安装方式**：
-  - 模块名：`garment_pattern_workspace_r1`（当前版本 `0.30.0`，GPL-3.0-or-later）。
-  - 通过 Blender「编辑 → 偏好设置 → 插件 → 从磁盘安装」安装插件 ZIP 并启用；升级覆盖旧版时若当前 Blender 进程已加载原生扩展 DLL（如 `contact_ldlt_x64.dll`），建议先停用并重启 Blender 或通过 `--factory-startup` 进程干净替换后再启用。
-- **独立 GPU Python 运行时**：Pure-Warp NeDO 求解器通过独立子进程或持久化会话桥与内置 NVIDIA Warp（1.20+）的外部 Python 虚拟环境通信（严禁直接把 Warp 导入 Blender 内部 Python）。通过环境变量 `G05R_NEDO_PYTHON` 或插件偏好设置指定该虚拟环境的 `python.exe`。
+  - 扩展 ID：`garment_pattern_workspace_r1`（当前版本 `0.40.0`，GPL-3.0-or-later，标准 Blender 5.3 原生扩展，模块路径 `bl_ext.user_default.garment_pattern_workspace_r1` 并自动别名注册为 `garment_pattern_workspace_r1`）。
+  - 通过 Blender「编辑 → 偏好设置 → 获取扩展 → 从磁盘安装」或命令行 `blender --background --command extension install-file -r user_default -e garment_pattern_workspace_r1-0.40.0-win64-full.zip` 一键安装；从 `v0.30.0` 旧版升级前请先停用并移除 `scripts/addons/garment_pattern_workspace_r1` 旧目录。
+- **零外部虚拟环境 GPU 运行时**：`win64-full.zip` 已内置 `warp_lang`（1.17+）官方轮子，Pure-Warp NeDO 求解器由独立子进程/持久化驻留守护进程直接调用 Blender 自身 Python 与扩展本地 `site-packages` 运行（绝不把 Warp 直接导入 Blender 宿主进程），无需配置外部虚拟环境或 `G05R_NEDO_PYTHON`；如使用 `lite.zip` 或自定义外部环境，仍可通过扩展偏好设置或 `G05R_NEDO_PYTHON` 指定外部 `python.exe`。
 - **求解引擎边界**：
   - **唯一正式 GPU 引擎**：Pure-Warp NeDO（静立精算、动作精算、实时交互试衣、实时拉布、统一测布卡片 `fabric_test`、试衣快照 `NeDO-1.0` 全线贯通）。
   - **已彻底退役**：旧版 `PPF` 二进制宿主与旧版 `Newton` 后端均已清除，严禁传 `engine='ppf'` 或 `engine='newton'`。
@@ -22,13 +22,13 @@
 
 打开工作台后，右侧边栏按制衣顺序分为五个阶段，底部配有 3D 视口快捷操作条（含「冻结所选」「硬化所选」一键开关）：
 
-| 阶段 | 核心界面能力 | `v0.30.0` 核心专业制衣控件与操作 ID |
+| 阶段 | 核心界面能力 | `v0.40.0` 核心专业制衣控件与操作 ID |
 | --- | --- | --- |
-| **1. 纸样** | 2D 毫米纸样编辑、曲线控制柄、参数表达式、省道/褶裥/剪切、剪口、布纹、28 款双校准面料预设与测布卡 | `gpw.import_paper_dxf`（无损导入外部 AAMA/ASTM DXF）；`api.apply_fabric_preset` / `api.update_fabric_color`（28 款物理+1:1 织纹预设与一键改染）；`api.generate_lining_from_shell`（一键表布生里布）；`api.generate_pleat_array`（一键刀褶/工字褶） |
-| **2. 摆位** | 人台绑定、骨骼/三角肌引导无穿入智能包裹摆位、层序与分步分组、全局与单裁片混合粒距 | `gpw.craft_piece_toggle`（冻结/硬化/停用）；`gpw.craft_piece_props`（粘合衬/内压/缩率/渲染厚度）；`gpw.bonding_zone_add/remove`（免切分局部贴衬）；`gpw.edge_craft_add/remove`（橡筋/抽褶/牵条/回折厚边）；`gpw.tack_add/remove`（布对布暗针）；`api.set_piece_spacings`（单裁片局部加密） |
-| **3. 配缝** | 2D/3D 配缝连线、1:N 分段配缝、反缝修复、纽扣、可滑动开合 3D 拉链与 3D 明线 | `gpw.seam_craft_edit`（折角/强度/牵条/分段启缝）；`api.audit_garment_preflight` / `api.fix_twisted_seams`（试衣前体检门禁与一键反缝）；`api.set_zipper_slider`（0.0–1.0 实时拉链开合）；`api.put_topstitch`（单针/双针/402 绷缝立体明线） |
-| **4. 试穿** | 实时 NeDO GPU 试衣与拉布、自动分步装衣、静立精算、A 转 I 姿与长程动作精算、NeDO-1.0 快照 | `api.run_staged_dressing`（由内向外自动分步冻结、开襟自动假缝、两步翻领、终稳层排斥归零）；`api.run_a_to_i_pose_review`（A 姿转 I 姿平滑审样）；`gpw.pin_mode_set`（`TEMP`/`PERMANENT`/`AVATAR` 三档定针） |
-| **5. 成衣** | 静立/动作审样场景、非破坏性实体厚度、双 UV 层、3D 纽扣/拉链/明线自动发布、精简 DXF 与厚边 OBJ 导出 | `scene.gpw_publish_thickness`（发布非破坏性实时继承材质的实体厚度）；`UVMap` + `UVMap_Packed01` 自动发布；`api.export_pattern_dxf`（曲率自适应精简 DXF + `SIZE:` 标注）；`api.export_garment_mesh`（带厚度多材质 OBJ/FBX） |
+| **1. 纸样** | 2D 毫米纸样编辑、五项高频二维剪裁工具、ISO 8559-1 量体与 2D 轮廓参考、28 款面料预设与测布卡 | `gpw.import_paper_dxf`；`pattern_tools_2d`（闭省修顺、跨缝顺角、剪展、贴袋克隆、保内线外扩）；`garment_measure`（16 项凸包软尺量体与轮廓投影）；`api.apply_fabric_preset` / `api.update_fabric_color`；`api.generate_lining_from_shell`；`api.generate_pleat_array` |
+| **2. 摆位** | 人台绑定、骨骼/三角肌引导无穿入摆位（省道防错缠、A 姿双臂排除）、一键贴缝/移出、层序与混合粒距 | `universal_arrange.snap_piece_to_seam_data` / `push_piece_outside_data`；`gpw.craft_piece_toggle`（冻结/当前垂坠角锁定硬化/停用）；`gpw.craft_piece_props`；`gpw.bonding_zone_add/remove`；`gpw.edge_craft_add/remove`；`gpw.tack_add/remove`；`api.set_piece_spacings` |
+| **3. 配缝** | 2D/3D 配缝连线、1:N 分段配缝、反缝修复、纽扣、复古缎面可滑动 3D 拉链与 0.28 mm 自动压暗明线 | `gpw.seam_craft_edit`；`api.audit_garment_preflight`（支持中文袖克夫与针织负松量豁免）/ `api.fix_twisted_seams`；`api.set_zipper_slider`；`api.put_topstitch`（默认 `thread_radius_mm=0.28, color_hex='AUTO'`） |
+| **4. 试穿** | 实时 NeDO GPU 试衣（`Ctrl+Alt` 跨层拉出 / `Ctrl+Shift` 理顺笔刷）、零重力先缝合、自动分步装衣、三级诊断 | `api.run_staged_dressing`；`api.run_a_to_i_pose_review`；`garment_diagnosis.diagnose_garment`（红/黄/灰三级诊断 + 拉伸热力图 + 正反面检查）；`gpw.pin_mode_set`；全局撤销卫士（`undo_guard`）与光标提示（`notice`） |
+| **5. 成衣** | 零 `.001` 后缀静立/动作审样、非破坏性厚度、双 UV、成衣松量核算、精简 DXF 与真实主色厚边 OBJ | `scene.gpw_publish_thickness`；`garment_measure` 试穿后自动成衣松量核算；`UVMap` + `UVMap_Packed01`；`api.export_pattern_dxf`；`api.export_garment_mesh`（自动写出真实线性主色 `.mtl` 并恢复节点） |
 
 ### 3D 视口与 2D 画布状态色标
 - **冰蓝色**：已冻结裁片（`frozen=True`，求解中作为刚性碰撞体零漂移）。
